@@ -22,6 +22,7 @@ class LookupEngine {
         var dictQuery = DictionaryQuery()
         var deinflector = Deinflector()
         var lookup: Lookup!
+        let styles: [DictionaryStyle]
 
         init(termPaths: [URL], freqPaths: [URL], pitchPaths: [URL], kanjiPaths: [URL]) {
             for path in termPaths {
@@ -37,6 +38,7 @@ class LookupEngine {
                 dictQuery.add_kanji_dict(std.string(path.path(percentEncoded: false)))
             }
             lookup = Lookup(&dictQuery, &deinflector)
+            styles = Array(dictQuery.get_styles())
         }
     }
 
@@ -94,8 +96,7 @@ class LookupEngine {
     }
 
     func getStyles() -> [DictionaryStyle] {
-        guard let bundle else { return [] }
-        return Array(bundle.dictQuery.get_styles())
+        bundle?.styles ?? []
     }
 
     func withMediaFile<T>(dictName: String, mediaPath: String, _ body: (Data) -> T) -> T {

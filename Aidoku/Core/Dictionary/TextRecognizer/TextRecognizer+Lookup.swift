@@ -9,48 +9,92 @@ import UIKit
 
 @available(iOS 18.0, *)
 extension TextRecognizer {
+    private struct ImageViewTransform {
+        let scaledWidth: CGFloat
+        let scaledHeight: CGFloat
+        let offsetX: CGFloat
+        let offsetY: CGFloat
+        let imageRect: CGRect
+
+        init?(viewSize: CGSize, imageSize: CGSize) {
+            guard viewSize.width > 0, viewSize.height > 0, imageSize.width > 0, imageSize.height > 0 else {
+                return nil
+            }
+            let scale = min(viewSize.width / imageSize.width, viewSize.height / imageSize.height)
+            self.scaledWidth = imageSize.width * scale
+            self.scaledHeight = imageSize.height * scale
+            self.offsetX = (viewSize.width - scaledWidth) / 2
+            self.offsetY = (viewSize.height - scaledHeight) / 2
+            self.imageRect = CGRect(x: offsetX, y: offsetY, width: scaledWidth, height: scaledHeight)
+        }
+
+        @inline(__always)
+        func normalizedPoint(from viewPoint: CGPoint) -> CGPoint? {
+            guard imageRect.contains(viewPoint) else { return nil }
+            return CGPoint(
+                x: (viewPoint.x - offsetX) / scaledWidth,
+                y: 1 - (viewPoint.y - offsetY) / scaledHeight
+            )
+        }
+
+        @inline(__always)
+        func viewRect(from normalizedRect: CGRect) -> CGRect {
+            CGRect(
+                x: offsetX + normalizedRect.origin.x * scaledWidth,
+                y: offsetY + (1 - normalizedRect.origin.y - normalizedRect.height) * scaledHeight,
+                width: normalizedRect.width * scaledWidth,
+                height: normalizedRect.height * scaledHeight
+            )
+        }
+    }
+
     func findText(at viewPoint: CGPoint, in imageView: UIView, imageSize: CGSize) -> Result? {
-        let sourceObservations: [(offset: Int, element: OCRObservation)] = Array(observations.enumerated())
         guard
-            !sourceObservations.isEmpty,
-            let normalizedPoint = normalizedImagePoint(viewPoint, in: imageView, imageSize: imageSize)
+            !observations.isEmpty,
+            let transform = ImageViewTransform(viewSize: imageView.bounds.size, imageSize: imageSize),
+            let normalizedPoint = transform.normalizedPoint(from: viewPoint)
         else {
             return nil
         }
 
-        let hitCandidates = sourceObservations.filter { $0.element.boundingRect.contains(normalizedPoint) }
+        var bestIndex: Int?
+        var bestArea = CGFloat.greatestFiniteMagnitude
+        var bestConfidence: Float = -Float.greatestFiniteMagnitude
 
-        let primary: (offset: Int, element: OCRObservation)? = hitCandidates.min { lhs, rhs in
-            let lhsArea = lhs.element.boundingRect.width * lhs.element.boundingRect.height
-            let rhsArea = rhs.element.boundingRect.width * rhs.element.boundingRect.height
-            if lhsArea != rhsArea {
-                return lhsArea < rhsArea
+        for index in observations.indices {
+            let obs = observations[index]
+            let rect = obs.boundingRect
+            guard rect.contains(normalizedPoint) else { continue }
+            let area = rect.width * rect.height
+            if area < bestArea || (area == bestArea && obs.confidence > bestConfidence) {
+                bestIndex = index
+                bestArea = area
+                bestConfidence = obs.confidence
             }
-            if lhs.element.confidence != rhs.element.confidence {
-                return lhs.element.confidence > rhs.element.confidence
-            }
-            return lhs.offset < rhs.offset
         }
 
+        guard let primaryIndex = bestIndex else { return nil }
+        let primaryObservation = observations[primaryIndex]
+        let primaryCharacters = primaryObservation.characters
         guard
-            let (primaryIndex, primaryObservation) = primary,
-            case let primaryCharacters = primaryObservation.characters,
             !primaryCharacters.isEmpty,
             let bestOffset = primaryCharacters.firstIndex(where: { $0.boundingRect.contains(normalizedPoint) })
         else {
             return nil
         }
 
-        let anchorRect = viewRect(from: primaryObservation.boundingRect, in: imageView, imageSize: imageSize)
+        let anchorRect = transform.viewRect(from: primaryObservation.boundingRect)
         let orderedCluster = orderedClusterForObservation(primaryIndex) ?? [primaryIndex]
 
         var lookupSlice = ""
         var charRects: [CGRect] = []
+        var contextText = ""
         var includeFromCurrent = false
 
         for clusterIndex in orderedCluster {
             let clusterObservation = observations[clusterIndex]
             let text = clusterObservation.text
+            contextText.append(text)
             guard !text.isEmpty else { continue }
 
             let startOffset: Int
@@ -66,77 +110,95 @@ extension TextRecognizer {
             guard startOffset < clusterObservation.characters.count else { continue }
 
             let startIndex = text.index(text.startIndex, offsetBy: startOffset)
-            lookupSlice += String(text[startIndex...])
+            lookupSlice.append(contentsOf: text[startIndex...])
 
+            charRects.reserveCapacity(charRects.count + (clusterObservation.characters.count - startOffset))
             for character in clusterObservation.characters[startOffset...] {
-                charRects.append(viewRect(from: character.boundingRect, in: imageView, imageSize: imageSize))
+                charRects.append(transform.viewRect(from: character.boundingRect))
             }
         }
 
-        let contextText = orderedCluster
-            .map { observations[$0].text }
-            .joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedContext = contextText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return Result(
             text: lookupSlice,
-            fullText: contextText.isEmpty ? primaryObservation.text : contextText,
+            fullText: trimmedContext.isEmpty ? primaryObservation.text : trimmedContext,
             charRect: anchorRect,
             charRects: charRects
         )
     }
 
     func paragraphOverlays(in imageView: UIView, imageSize: CGSize) -> [ParagraphOverlay] {
-        let clusters = cachedClusters
-        guard !clusters.isEmpty else { return [] }
+        guard
+            !cachedOrderedClusters.isEmpty,
+            let transform = ImageViewTransform(viewSize: imageView.bounds.size, imageSize: imageSize)
+        else {
+            return []
+        }
 
-        return clusters.compactMap { cluster -> ParagraphOverlay? in
-            let indices = orderedClusterIndices(cluster)
+        struct SegmentBuild {
+            let text: String
+            let rect: CGRect
+            let charRects: [CGRect]
+        }
 
+        return cachedOrderedClusters.compactMap { indices -> ParagraphOverlay? in
             var mergedRect: CGRect = .null
             for index in indices {
                 mergedRect = mergedRect.union(observations[index].boundingRect)
             }
 
             guard !mergedRect.isNull, !mergedRect.isEmpty else { return nil }
-            let overlayRect = viewRect(from: mergedRect, in: imageView, imageSize: imageSize)
+            let overlayRect = transform.viewRect(from: mergedRect)
             guard overlayRect.width > 12, overlayRect.height > 8 else { return nil }
 
-            struct SegmentBuild {
-                let text: String
-                let rect: CGRect
-                let charRects: [CGRect]
-            }
+            var segmentBuilds: [SegmentBuild] = []
+            segmentBuilds.reserveCapacity(indices.count)
+            var rawMergedText = ""
 
-            let segmentBuilds = indices.compactMap { index -> SegmentBuild? in
+            for index in indices {
                 let observation = observations[index]
                 let text = observation.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { return nil }
-                let rect = viewRect(from: observation.boundingRect, in: imageView, imageSize: imageSize)
-                guard !rect.isNull, !rect.isEmpty else { return nil }
-                let charRects = observation.characters.map { viewRect(from: $0.boundingRect, in: imageView, imageSize: imageSize) }
-                guard !charRects.isEmpty else { return nil }
-                return .init(text: text, rect: rect, charRects: charRects)
+                guard !text.isEmpty else { continue }
+                let rect = transform.viewRect(from: observation.boundingRect)
+                guard !rect.isNull, !rect.isEmpty else { continue }
+                let chars = observation.characters
+                guard !chars.isEmpty else { continue }
+                var charRects: [CGRect] = []
+                charRects.reserveCapacity(chars.count)
+                for char in chars {
+                    charRects.append(transform.viewRect(from: char.boundingRect))
+                }
+                segmentBuilds.append(.init(text: text, rect: rect, charRects: charRects))
+                rawMergedText.append(text)
             }
 
-            let mergedText = segmentBuilds.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            let mergedText = rawMergedText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !mergedText.isEmpty else { return nil }
 
+            // Precompute character indices once per paragraph (O(L) instead of O(L^2))
+            let textIndices = Array(mergedText.indices)
+            let textCount = textIndices.count
+
             var currentOffset = 0
-            let segments = segmentBuilds.map { segment -> ParagraphOverlay.Segment in
+            var segments: [ParagraphOverlay.Segment] = []
+            segments.reserveCapacity(segmentBuilds.count)
+
+            for segment in segmentBuilds {
                 let startOffset = currentOffset
                 currentOffset += segment.text.count
 
-                let charHits = segment.charRects.enumerated().compactMap { idx, rect -> ParagraphOverlay.CharHit? in
+                var charHits: [ParagraphOverlay.CharHit] = []
+                charHits.reserveCapacity(segment.charRects.count)
+                for (idx, rect) in segment.charRects.enumerated() {
                     let globalOffset = startOffset + idx
-                    guard globalOffset < mergedText.count else { return nil }
-                    let sliceStart = mergedText.index(mergedText.startIndex, offsetBy: globalOffset)
-                    let slice = String(mergedText[sliceStart...])
-                    guard !slice.isEmpty else { return nil }
-                    return .init(text: slice, rect: rect)
+                    guard globalOffset < textCount else { break }
+                    let slice = String(mergedText[textIndices[globalOffset]...])
+                    guard !slice.isEmpty else { continue }
+                    charHits.append(.init(text: slice, rect: rect))
                 }
 
-                return .init(text: segment.text, rect: segment.rect, charHits: charHits)
+                segments.append(.init(text: segment.text, rect: segment.rect, charHits: charHits))
             }
 
             return ParagraphOverlay(
@@ -145,47 +207,5 @@ extension TextRecognizer {
                 segments: segments
             )
         }
-    }
-
-    private func normalizedImagePoint(_ viewPoint: CGPoint, in imageView: UIView, imageSize: CGSize) -> CGPoint? {
-        let viewSize = imageView.bounds.size
-        guard viewSize.width > 0, viewSize.height > 0 else { return nil }
-
-        let widthRatio = viewSize.width / imageSize.width
-        let heightRatio = viewSize.height / imageSize.height
-        let scale = min(widthRatio, heightRatio)
-
-        let scaledWidth = imageSize.width * scale
-        let scaledHeight = imageSize.height * scale
-        let offsetX = (viewSize.width - scaledWidth) / 2
-        let offsetY = (viewSize.height - scaledHeight) / 2
-
-        let imageRect = CGRect(x: offsetX, y: offsetY, width: scaledWidth, height: scaledHeight)
-        guard imageRect.contains(viewPoint) else { return nil }
-
-        let normalizedX = (viewPoint.x - imageRect.origin.x) / imageRect.width
-        let normalizedY = 1 - (viewPoint.y - imageRect.origin.y) / imageRect.height
-
-        return CGPoint(x: normalizedX, y: normalizedY)
-    }
-
-    private func viewRect(from normalizedRect: CGRect, in imageView: UIView, imageSize: CGSize) -> CGRect {
-        let viewSize = imageView.bounds.size
-
-        let widthRatio = viewSize.width / imageSize.width
-        let heightRatio = viewSize.height / imageSize.height
-        let scale = min(widthRatio, heightRatio)
-
-        let scaledWidth = imageSize.width * scale
-        let scaledHeight = imageSize.height * scale
-        let offsetX = (viewSize.width - scaledWidth) / 2
-        let offsetY = (viewSize.height - scaledHeight) / 2
-
-        let x = offsetX + normalizedRect.origin.x * scaledWidth
-        let y = offsetY + (1 - normalizedRect.origin.y - normalizedRect.height) * scaledHeight
-        let width = normalizedRect.width * scaledWidth
-        let height = normalizedRect.height * scaledHeight
-
-        return CGRect(x: x, y: y, width: width, height: height)
     }
 }

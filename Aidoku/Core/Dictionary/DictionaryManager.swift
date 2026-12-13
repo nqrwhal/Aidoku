@@ -44,6 +44,12 @@ class DictionaryManager {
     }
 
     private static let configFileName = "config.json"
+    private static let autoUpdateSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.allowsExpensiveNetworkAccess = false
+        config.allowsConstrainedNetworkAccess = false
+        return URLSession(configuration: config)
+    }()
     //    private static let collapsedConfig = "collapsed.json"
 
     private init() {
@@ -98,11 +104,16 @@ class DictionaryManager {
     }
 
     func collectDictionaries(storedDicts: [DictionaryInfo], configDicts: [DictionaryConfig.DictionaryEntry]) -> [DictionaryInfo] {
+        let storedByFileName = Dictionary(
+            storedDicts.map { ($0.path.lastPathComponent, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var result: [DictionaryInfo] = []
+        result.reserveCapacity(storedDicts.count)
 
         // collect dictionaries that are saved in config
         for configDict in configDicts.sorted(by: { $0.order < $1.order }) {
-            if let stored = storedDicts.first(where: { $0.path.lastPathComponent == configDict.fileName }) {
+            if let stored = storedByFileName[configDict.fileName] {
                 var dictInfo = stored
                 dictInfo.isEnabled = configDict.isEnabled
                 dictInfo.order = configDict.order
@@ -112,7 +123,7 @@ class DictionaryManager {
         }
 
         // append remaining dicts that were imported
-        let currentResult = Set(result.map({ $0.path.lastPathComponent }))
+        let currentResult = Set(result.map(\.path.lastPathComponent))
         for storedDict in storedDicts where !currentResult.contains(storedDict.path.lastPathComponent) {
             var dictInfo = storedDict
             dictInfo.isEnabled = true
@@ -130,6 +141,7 @@ class DictionaryManager {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
 
+        let decoder = JSONDecoder()
         return try FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -145,7 +157,7 @@ class DictionaryManager {
                 case let url = $0.appendingPathComponent("index.json"),
                 FileManager.default.fileExists(atPath: url.path(percentEncoded: false)),
                 let data = try? Data(contentsOf: url),
-                let index = try? JSONDecoder().decode(DictionaryIndex.self, from: data)
+                let index = try? decoder.decode(DictionaryIndex.self, from: data)
                     else {
                 try? FileManager.default.removeItem(at: $0)
                 return nil
@@ -512,10 +524,7 @@ class DictionaryManager {
         let lastUpdate = AppSettings.dictionary.lastUpdate.get()
         guard Date.now.timeIntervalSince(lastUpdate) >= interval else { return }
 
-        let config = URLSessionConfiguration.default
-        config.allowsExpensiveNetworkAccess = false
-        config.allowsConstrainedNetworkAccess = false
-        updateDictionaries(showErrors: false, session: URLSession(configuration: config))
+        updateDictionaries(showErrors: false, session: Self.autoUpdateSession)
     }
 }
 

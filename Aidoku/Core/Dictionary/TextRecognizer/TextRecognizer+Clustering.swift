@@ -67,22 +67,44 @@ extension TextRecognizer {
     }
 
     private func computeClusterIndices() -> [[Int]] {
-        var unvisited = Set(observations.indices)
+        let count = observations.count
+        guard count > 0 else { return [] }
+
+        let rects = observations.map(\.boundingRect)
+        let orientations = observations.indices.map(orientation(for:))
+
+        var remaining = Array(0..<count)
         var clusters: [[Int]] = []
+        var queue: [Int] = []
+        queue.reserveCapacity(count)
 
-        while let seed = unvisited.first {
+        while let seed = remaining.popLast() {
             var cluster: [Int] = []
-            var queue = [seed]
-            unvisited.remove(seed)
+            queue.removeAll(keepingCapacity: true)
+            queue.append(seed)
+            var head = 0
 
-            while let current = queue.first {
-                queue.removeFirst()
+            while head < queue.count {
+                let current = queue[head]
+                head += 1
                 cluster.append(current)
-                for neighbor in unvisited where isContextNeighbor(current, neighbor) {
-                    queue.append(neighbor)
-                }
-                for item in queue {
-                    unvisited.remove(item)
+
+                let currentRect = rects[current]
+                let currentOrientation = orientations[current]
+                var i = remaining.count - 1
+                while i >= 0 {
+                    let neighbor = remaining[i]
+                    if isContextNeighbor(
+                        a: currentRect,
+                        lhsOrientation: currentOrientation,
+                        b: rects[neighbor],
+                        rhsOrientation: orientations[neighbor]
+                    ) {
+                        queue.append(neighbor)
+                        remaining.swapAt(i, remaining.count - 1)
+                        remaining.removeLast()
+                    }
+                    i -= 1
                 }
             }
 
@@ -227,12 +249,18 @@ extension TextRecognizer {
         }
     }
 
-    private func isContextNeighbor(_ lhs: Int, _ rhs: Int) -> Bool {
-        let a = observations[lhs].boundingRect
-        let b = observations[rhs].boundingRect
-        let centerDistance = hypot(a.midX - b.midX, a.midY - b.midY)
+    private func isContextNeighbor(
+        a: CGRect,
+        lhsOrientation: ReadingOrientation,
+        b: CGRect,
+        rhsOrientation: ReadingOrientation
+    ) -> Bool {
+        let dx = a.midX - b.midX
+        let dy = a.midY - b.midY
+        let centerDistanceSq = dx * dx + dy * dy
         let sizeScale = max(max(a.width, a.height), max(b.width, b.height))
-        guard centerDistance <= sizeScale * 3.5 else { return false }
+        let maxDist = sizeScale * 3.5
+        guard centerDistanceSq <= maxDist * maxDist else { return false }
 
         let xGap = max(0, max(b.minX - a.maxX, a.minX - b.maxX))
         let yGap = max(0, max(b.minY - a.maxY, a.minY - b.maxY))
@@ -240,29 +268,29 @@ extension TextRecognizer {
         let xOverlap = overlapRatio(a.minX, a.maxX, b.minX, b.maxX, divisor: min(a.width, b.width))
         let yOverlap = overlapRatio(a.minY, a.maxY, b.minY, b.maxY, divisor: min(a.height, b.height))
 
-        let lhsOrientation = orientation(for: lhs)
-        let rhsOrientation = orientation(for: rhs)
-
         if lhsOrientation == .vertical && rhsOrientation == .vertical {
             let thicknessScale = max(min(a.width, a.height), min(b.width, b.height))
             let sameColumn = xOverlap > 0.45 && yGap < thicknessScale * 1.8
-            let adjacentColumn = yOverlap > 0.50 && xGap < thicknessScale * 1
+            let adjacentColumn = yOverlap > 0.50 && xGap < thicknessScale
             guard sameColumn || adjacentColumn else { return false }
-            let connected = centerDistance <= thicknessScale * 3
-            return connected
+            let connectedLimit = thicknessScale * 3
+            return centerDistanceSq <= connectedLimit * connectedLimit
         }
 
-        let sameLine = yOverlap > 0.28 && xGap < max(a.width, b.width) * 1.2
-        let adjacentLine = xOverlap > 0.28 && yGap < max(a.height, b.height) * 1.6
-        let sameColumn = xOverlap > 0.28 && yGap < max(a.height, b.height) * 1.2
-        let adjacentColumn = yOverlap > 0.28 && xGap < max(a.width, b.width) * 1.6
+        let maxW = max(a.width, b.width)
+        let maxH = max(a.height, b.height)
+        let sameLine = yOverlap > 0.28 && xGap < maxW * 1.2
+        let adjacentLine = xOverlap > 0.28 && yGap < maxH * 1.6
+        let sameColumn = xOverlap > 0.28 && yGap < maxH * 1.2
+        let adjacentColumn = yOverlap > 0.28 && xGap < maxW * 1.6
         guard sameLine || adjacentLine || sameColumn || adjacentColumn else { return false }
 
         if lhsOrientation == rhsOrientation {
-            return centerDistance <= sizeScale * 3.5
+            return true
         }
 
-        return centerDistance <= sizeScale * 1.15
+        let mixedLimit = sizeScale * 1.15
+        return centerDistanceSq <= mixedLimit * mixedLimit
     }
 
     private func overlapRatio(_ a0: CGFloat, _ a1: CGFloat, _ b0: CGFloat, _ b1: CGFloat, divisor: CGFloat) -> CGFloat {
