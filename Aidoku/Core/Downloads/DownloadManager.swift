@@ -545,7 +545,7 @@ extension DownloadManager {
         knownChapterKeys: [String]
     ) -> (statuses: [String: DownloadStatus], extraDownloadedChapters: [AidokuRunner.Chapter]) {
         let mangaDirectory = cache.directory(for: identifier)
-        let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .creationDateKey]
+        let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .creationDateKey]
         guard let allEntries = try? FileManager.default.contentsOfDirectory(
             at: mangaDirectory,
             includingPropertiesForKeys: Array(resourceKeys),
@@ -562,6 +562,7 @@ extension DownloadManager {
             let name = entry.lastPathComponent
             let values = try? entry.resourceValues(forKeys: resourceKeys)
             let isDir = values?.isDirectory == true
+            let isRegularCbz = values?.isRegularFile == true && entry.pathExtension == "cbz"
             if name.hasPrefix(DownloadCache.tmpDirectoryPrefix) {
                 if isDir {
                     let dirName = String(name.dropFirst(DownloadCache.tmpDirectoryPrefix.count))
@@ -571,8 +572,8 @@ extension DownloadManager {
                         candidateExtraEntries.append((entry, dirName, true, values?.creationDate))
                     }
                 }
-            } else if !name.hasPrefix(".") && (isDir || entry.pathExtension == "cbz") {
-                let dirName = entry.pathExtension == "cbz"
+            } else if !name.hasPrefix(".") && (isDir || isRegularCbz) {
+                let dirName = isRegularCbz
                     ? entry.deletingPathExtension().lastPathComponent
                     : name
                 finishedDirNames.insert(dirName)
