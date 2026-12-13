@@ -30,14 +30,35 @@ extension CoreDataManager {
     }
 
     /// Get all library manga objects.
-    func getLibraryManga(category: String? = nil, context: NSManagedObjectContext) -> [LibraryMangaObject] {
+    func getLibraryManga(
+        category: String? = nil,
+        prefetchCategories: Bool = false,
+        context: NSManagedObjectContext
+    ) -> [LibraryMangaObject] {
         let request = LibraryMangaObject.fetchRequest()
         if let category = category {
             request.predicate = NSPredicate(format: "manga != nil AND any categories.title = %@", category)
         } else {
             request.predicate = NSPredicate(format: "manga != nil")
         }
+        request.relationshipKeyPathsForPrefetching = prefetchCategories ? ["manga", "categories"] : ["manga"]
         return (try? context.fetch(request)) ?? []
+    }
+
+    /// Returns the set of all manga identifiers currently in the library.
+    func getLibraryMangaIds(context: NSManagedObjectContext) -> Set<MangaIdentifier> {
+        let request = NSFetchRequest<NSDictionary>(entityName: "LibraryManga")
+        request.resultType = .dictionaryResultType
+        request.predicate = NSPredicate(format: "manga != nil")
+        request.propertiesToFetch = ["manga.sourceId", "manga.id"]
+        guard let rows = try? context.fetch(request) else { return [] }
+        var ids = Set<MangaIdentifier>(minimumCapacity: rows.count)
+        for row in rows {
+            if let sourceId = row["manga.sourceId"] as? String, let mangaId = row["manga.id"] as? String {
+                ids.insert(MangaIdentifier(sourceKey: sourceId, mangaKey: mangaId))
+            }
+        }
+        return ids
     }
 
     /// Check if a library object exists.

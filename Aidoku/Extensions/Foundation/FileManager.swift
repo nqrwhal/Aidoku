@@ -21,12 +21,19 @@ extension URL {
     }
 
     var contents: [URL] {
-        (try? FileManager.default.contentsOfDirectory(at: self, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+        (try? FileManager.default.contentsOfDirectory(
+            at: self,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: .skipsHiddenFiles
+        )) ?? []
     }
 
     /// Directory contents with hidden entries included.
     var contentsIncludingHidden: [URL] {
-        (try? FileManager.default.contentsOfDirectory(at: self, includingPropertiesForKeys: nil)) ?? []
+        (try? FileManager.default.contentsOfDirectory(
+            at: self,
+            includingPropertiesForKeys: [.isDirectoryKey]
+        )) ?? []
     }
 
     var isDirectory: Bool {
@@ -38,11 +45,10 @@ extension URL {
             at: self,
             includingPropertiesForKeys: [.contentModificationDateKey]
         ) {
-            return urls.sorted {
-                ((try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date.distantPast)
-                >
-                ((try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date.distantPast)
-            }
+            return urls
+                .map { ($0, (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast) }
+                .sorted { $0.1 > $1.1 }
+                .map(\.0)
         }
         return self.contents
     }
@@ -56,7 +62,7 @@ extension URL {
     }
 
     func appendingSafePathComponent(_ pathComponent: String) -> URL {
-        self.appendingPathComponent(pathComponent.components(separatedBy: Self.invalidDirectoryCharacters).joined())
+        self.appendingPathComponent(pathComponent.directoryName)
     }
 
     func append(path: String) -> URL {
@@ -73,16 +79,26 @@ extension URL {
 }
 
 extension FileManager {
+    private static let cachedDocumentDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    private static let cachedApplicationSupportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    private static let cachedCachesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+
     var documentDirectory: URL {
-        urls(for: .documentDirectory, in: .userDomainMask)[0]
+        self === FileManager.default
+            ? Self.cachedDocumentDirectory
+            : urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
     var applicationSupportDirectory: URL {
-        urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        self === FileManager.default
+            ? Self.cachedApplicationSupportDirectory
+            : urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     }
 
     var cachesDirectory: URL {
-        urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        self === FileManager.default
+            ? Self.cachedCachesDirectory
+            : urls(for: .cachesDirectory, in: .userDomainMask)[0]
     }
 
     func moveFiles(in sourceDirectory: URL, to destinationDirectory: URL) {
@@ -115,9 +131,10 @@ extension FileManager {
             return 0
         }
 
+        let keySet = Set(keys)
         var size: Int64 = 0
         for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else {
+            guard let values = try? fileURL.resourceValues(forKeys: keySet), values.isRegularFile == true else {
                 continue
             }
             size += Int64(
@@ -148,6 +165,9 @@ extension FileManager {
 
 extension String {
     var directoryName: String {
-        self.components(separatedBy: URL.invalidDirectoryCharacters).joined()
+        if utf8.allSatisfy({ $0 >= 0x20 && $0 < 0x7F && $0 != 0x2F && $0 != 0x3A }) {
+            return self
+        }
+        return self.components(separatedBy: URL.invalidDirectoryCharacters).joined()
     }
 }

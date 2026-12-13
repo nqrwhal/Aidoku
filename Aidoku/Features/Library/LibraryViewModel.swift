@@ -280,7 +280,7 @@ extension LibraryViewModel {
                 }
 
                 let categories: Set<String> = if hasCategoryFilter, let objects = libraryObject.categories?.allObjects as? [CategoryObject] {
-                    Set(objects.map(\.title))
+                    Set(objects.compactMap(\.title))
                 } else {
                     []
                 }
@@ -486,7 +486,7 @@ extension LibraryViewModel {
         guard !mangaIds.isEmpty else { return }
 
         // fetch new unread counts in a single background context and grouped query
-        let unreadCounts = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
+        let unreadCounts = await CoreDataManager.shared.container.performBackgroundTask { @Sendable [mangaIds] context in
             CoreDataManager.shared.unreadCounts(for: mangaIds, context: context)
         }
 
@@ -541,25 +541,30 @@ extension LibraryViewModel {
     }
 
     func fetchDownloadCounts(for identifier: MangaIdentifier? = nil) async {
-        var downloadCounts: [MangaIdentifier: Int] = [:]
         if let identifier {
-            downloadCounts[identifier] = await DownloadManager.shared.downloadsCount(for: identifier)
-        } else {
-            let currentManga = self.manga + self.pinnedManga
-            for manga in currentManga {
-                let identifier = manga.id
-                downloadCounts[identifier] = await DownloadManager.shared.downloadsCount(for: identifier)
-            }
-        }
-        for (i, manga) in self.pinnedManga.enumerated() {
-            if let count = downloadCounts[manga.id] {
+            let count = await DownloadManager.shared.downloadsCount(for: identifier)
+            for i in self.pinnedManga.indices where self.pinnedManga[i].id == identifier {
                 self.pinnedManga[i].downloads = count
             }
-        }
-        for (i, manga) in self.manga.enumerated() {
-            if let count = downloadCounts[manga.id] {
+            for i in self.manga.indices where self.manga[i].id == identifier {
                 self.manga[i].downloads = count
             }
+            return
+        }
+
+        var mangaIds: [MangaIdentifier] = []
+        mangaIds.reserveCapacity(self.manga.count + self.pinnedManga.count)
+        for item in self.manga { mangaIds.append(item.id) }
+        for item in self.pinnedManga { mangaIds.append(item.id) }
+        guard !mangaIds.isEmpty else { return }
+
+        let downloadCounts = await DownloadManager.shared.downloadsCounts(for: mangaIds)
+        let queriedIds = Set(mangaIds)
+        for i in self.pinnedManga.indices where queriedIds.contains(self.pinnedManga[i].id) {
+            self.pinnedManga[i].downloads = downloadCounts[self.pinnedManga[i].id] ?? 0
+        }
+        for i in self.manga.indices where queriedIds.contains(self.manga[i].id) {
+            self.manga[i].downloads = downloadCounts[self.manga[i].id] ?? 0
         }
     }
 

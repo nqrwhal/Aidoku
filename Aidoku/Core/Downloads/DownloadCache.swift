@@ -21,11 +21,19 @@ class DownloadCache {
 
     // create cache from filesystem
     private func load() {
+        rootDirectory.subdirectories = [:]
         for sourceDirectory in DownloadManager.directory.contents where sourceDirectory.isDirectory {
-            rootDirectory.subdirectories[sourceDirectory.lastPathComponent] = Directory(url: sourceDirectory)
+            let sourceName = sourceDirectory.lastPathComponent
+            var mangaDirectories: [String: Directory] = [:]
             for mangaDirectory in sourceDirectory.contents where mangaDirectory.isDirectory {
                 var chapterDirectories: [String: Directory] = [:]
                 for chapterFileOrDirectory in mangaDirectory.contents {
+                    guard
+                        (chapterFileOrDirectory.isDirectory || chapterFileOrDirectory.pathExtension == "cbz")
+                            && !chapterFileOrDirectory.lastPathComponent.hasPrefix(Self.tmpDirectoryPrefix)
+                    else {
+                        continue
+                    }
                     let key = if chapterFileOrDirectory.pathExtension.isEmpty {
                         chapterFileOrDirectory.lastPathComponent
                     } else {
@@ -33,40 +41,38 @@ class DownloadCache {
                     }
                     chapterDirectories[key] = Directory(url: chapterFileOrDirectory)
                 }
-                rootDirectory
-                    .subdirectories[sourceDirectory.lastPathComponent]?
-                    .subdirectories[mangaDirectory.lastPathComponent] = Directory(
-                        url: mangaDirectory,
-                        subdirectories: chapterDirectories
-                    )
+                mangaDirectories[mangaDirectory.lastPathComponent] = Directory(
+                    url: mangaDirectory,
+                    subdirectories: chapterDirectories
+                )
             }
+            rootDirectory.subdirectories[sourceName] = Directory(
+                url: sourceDirectory,
+                subdirectories: mangaDirectories
+            )
         }
         loaded = true
     }
 
     // add chapter to directory cache
     func add(chapter: ChapterIdentifier) {
-        let sourceDirectory = rootDirectory.subdirectories[chapter.sourceKey.directoryName]
-        let sourceDirectoryURL = DownloadManager.directory.appendingSafePathComponent(chapter.sourceKey)
-        if sourceDirectory == nil {
-            rootDirectory.subdirectories[chapter.sourceKey.directoryName] = Directory(
-                url: sourceDirectoryURL
+        if !loaded { load() }
+        let sourceKey = chapter.sourceKey.directoryName
+        let mangaKey = chapter.mangaKey.directoryName
+        let chapterKey = chapter.chapterKey.directoryName
+        let sourceDirectoryURL = DownloadManager.directory.appendingPathComponent(sourceKey)
+        if rootDirectory.subdirectories[sourceKey] == nil {
+            rootDirectory.subdirectories[sourceKey] = Directory(url: sourceDirectoryURL)
+        }
+        if rootDirectory.subdirectories[sourceKey]?.subdirectories[mangaKey] == nil {
+            rootDirectory.subdirectories[sourceKey]?.subdirectories[mangaKey] = Directory(
+                url: sourceDirectoryURL.appendingPathComponent(mangaKey)
             )
         }
-        if sourceDirectory?.subdirectories[chapter.mangaKey.directoryName] == nil {
-            rootDirectory
-                .subdirectories[chapter.sourceKey.directoryName]?
-                .subdirectories[chapter.mangaKey.directoryName] = Directory(
-                    url: sourceDirectoryURL.appendingSafePathComponent(chapter.mangaKey)
-                )
-        }
-        if sourceDirectory?.subdirectories[chapter.mangaKey.directoryName]?.subdirectories[chapter.chapterKey.directoryName] == nil {
-            rootDirectory
-                .subdirectories[chapter.sourceKey.directoryName]?
-                .subdirectories[chapter.mangaKey.directoryName]?
-                .subdirectories[chapter.chapterKey.directoryName] = Directory(
-                    url: directory(for: chapter)
-                )
+        if rootDirectory.subdirectories[sourceKey]?.subdirectories[mangaKey]?.subdirectories[chapterKey] == nil {
+            rootDirectory.subdirectories[sourceKey]?.subdirectories[mangaKey]?.subdirectories[chapterKey] = Directory(
+                url: directory(for: chapter)
+            )
         }
     }
 
@@ -81,8 +87,15 @@ class DownloadCache {
             .subdirectories[chapter.chapterKey.directoryName] = nil
     }
 
+    func remove(chapters: [ChapterIdentifier]) {
+        for chapter in chapters {
+            remove(chapter: chapter)
+        }
+    }
+
     func removeAll() {
         DownloadManager.directory.removeItem()
+        rootDirectory.subdirectories = [:]
     }
 }
 

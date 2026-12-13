@@ -132,6 +132,37 @@ actor DownloadManager {
             .count
     }
 
+    /// Batch-compute download counts for multiple manga in a single filesystem pass,
+    /// only visiting source/manga directories that actually exist on disk.
+    func downloadsCounts(for identifiers: [MangaIdentifier]) -> [MangaIdentifier: Int] {
+        guard !identifiers.isEmpty, Self.directory.exists else { return [:] }
+
+        var requestedBySource: [String: [String: [MangaIdentifier]]] = [:]
+        for identifier in identifiers {
+            requestedBySource[identifier.sourceKey.directoryName, default: [:]][
+                identifier.mangaKey.directoryName,
+                default: []
+            ].append(identifier)
+        }
+
+        var counts: [MangaIdentifier: Int] = [:]
+        for sourceDirectory in Self.directory.contents where sourceDirectory.isDirectory {
+            guard let mangaMap = requestedBySource[sourceDirectory.lastPathComponent] else { continue }
+            for mangaDirectory in sourceDirectory.contents where mangaDirectory.isDirectory {
+                guard let matchingIds = mangaMap[mangaDirectory.lastPathComponent] else { continue }
+                var count = 0
+                for entry in mangaDirectory.contents
+                where (entry.isDirectory || entry.pathExtension == "cbz") && !entry.lastPathComponent.hasPrefix(".tmp") {
+                    count += 1
+                }
+                for id in matchingIds {
+                    counts[id] = count
+                }
+            }
+        }
+        return counts
+    }
+
     func hasQueuedDownloads() async -> Bool {
         await queue.hasQueuedDownloads()
     }
@@ -185,14 +216,14 @@ extension DownloadManager {
     /// Download all chapters for a manga.
     func downloadAll(manga: AidokuRunner.Manga) async {
         let allChapters = await chapters(for: manga)
+        let downloadedKeys = await cache.downloadedChapterKeys(for: manga.identifier)
 
         var chaptersToDownload: [AidokuRunner.Chapter] = []
+        chaptersToDownload.reserveCapacity(allChapters.count)
 
         for chapter in allChapters {
             guard !chapter.locked else { continue }
-            let identifier = ChapterIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: chapter.key)
-            let downloaded = await isChapterDownloaded(chapter: identifier)
-            if !downloaded {
+            if !downloadedKeys.contains(chapter.key.directoryName) {
                 chaptersToDownload.append(chapter)
             }
         }
@@ -208,6 +239,7 @@ extension DownloadManager {
         let allChapters = await chapters(for: manga)
         let queuedDownloads = await queue.queue[manga.sourceKey] ?? []
         let queuedChapters = Set(queuedDownloads.map(\.chapterIdentifier))
+        let downloadedKeys = await cache.downloadedChapterKeys(for: manga.identifier)
 
         var chaptersToDownload: [AidokuRunner.Chapter] = []
 
@@ -217,8 +249,7 @@ extension DownloadManager {
             guard isUnread else { continue }
             let identifier = ChapterIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: chapter.key)
             guard !queuedChapters.contains(identifier) else { continue }
-            let downloaded = await isChapterDownloaded(chapter: identifier)
-            if !downloaded {
+            if !downloadedKeys.contains(chapter.key.directoryName) {
                 chaptersToDownload.append(chapter)
                 if let limit, chaptersToDownload.count >= limit { break }
             }
@@ -240,6 +271,10 @@ extension DownloadManager {
 
     /// Remove downloads for specified chapters.
     func delete(chapters: [ChapterIdentifier]) async {
+        var removedByManga: [MangaIdentifier: [ChapterIdentifier]] = [:]
+        var allRemoved: [ChapterIdentifier] = []
+        allRemoved.reserveCapacity(chapters.count)
+
         for chapter in chapters {
             let directory = cache.directory(for: chapter)
             let archiveURL = directory.appendingPathExtension("cbz")
@@ -249,21 +284,29 @@ extension DownloadManager {
                 directory.removeItem()
                 archiveURL.removeItem()
                 tmpDirectory.removeItem()
-                await cache.remove(chapter: chapter)
+                allRemoved.append(chapter)
+                removedByManga[chapter.mangaIdentifier, default: []].append(chapter)
+            }
+        }
 
-                // check if all chapters have been removed (then remove manga directory)
-                let manga = chapter.mangaIdentifier
-                let hasRemainingChapters = cache.directory(for: manga)
-                    .contentsIncludingHidden
-                    .contains {
-                        guard $0.isDirectory || $0.pathExtension == "cbz" else { return false }
-                        guard $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix) else { return true }
-                        // a failed download counts as remaining
-                        return cache.hasFailureMarker(inTmpDirectory: $0)
-                    }
-                if !hasRemainingChapters {
-                    await deleteChapters(for: manga)
-                } else {
+        if !allRemoved.isEmpty {
+            await cache.remove(chapters: allRemoved)
+        }
+
+        for (manga, removedChapters) in removedByManga {
+            // check once per manga if all chapters have been removed (then remove manga directory)
+            let hasRemainingChapters = cache.directory(for: manga)
+                .contentsIncludingHidden
+                .contains {
+                    guard $0.isDirectory || $0.pathExtension == "cbz" else { return false }
+                    guard $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix) else { return true }
+                    // a failed download counts as remaining
+                    return cache.hasFailureMarker(inTmpDirectory: $0)
+                }
+            if !hasRemainingChapters {
+                await deleteChapters(for: manga)
+            } else {
+                for chapter in removedChapters {
                     NotificationCenter.default.post(name: .downloadRemoved, object: chapter)
                 }
             }
@@ -365,6 +408,19 @@ extension DownloadManager {
             return []
         }
 
+        struct ScannedManga {
+            let sourceId: String
+            let mangaId: String
+            let mangaDirectory: URL
+            let totalSize: Int64
+            let chapterCount: Int
+            let comicInfo: ComicInfo?
+            let extraMangaKey: String?
+        }
+
+        var scanned: [ScannedManga] = []
+        var fallbackSourceIds: Set<String> = []
+
         // Scan source directories
         let sourceDirectories = Self.directory.contents.filter { $0.isDirectory }
 
@@ -387,81 +443,83 @@ extension DownloadManager {
                 let totalSize = await calculateDirectorySize(mangaDirectory, includingHidden: true)
                 let chapterCount = chapterDirectories.count
 
-                // Try to load metadata from the manga directory first
-                let firstComicInfo = findComicInfo(in: mangaDirectory)
+                // Try to load metadata from the already-scanned chapter entries first
+                let firstComicInfo = findComicInfo(in: chapterDirectories)
                 let extraData = firstComicInfo?.extraData()
+                if firstComicInfo == nil {
+                    fallbackSourceIds.insert(sourceId)
+                }
 
-                // Fallback to CoreData only if no stored metadata exists
-                let mangaMetadata = if let firstComicInfo {
-                    (
-                        title: firstComicInfo.series,
-                        coverUrl: mangaDirectory.appendingPathComponent("cover.png").absoluteString,
-                        isInLibrary: await withCheckedContinuation { continuation in
-                            CoreDataManager.shared.container.performBackgroundTask { context in
-                                let isInLibrary = CoreDataManager.shared.hasLibraryManga(
-                                    mangaId: .init(sourceKey: sourceId, mangaKey: extraData?.mangaKey ?? mangaId),
-                                    context: context
-                                )
-                                continuation.resume(returning: isInLibrary)
+                scanned.append(ScannedManga(
+                    sourceId: sourceId,
+                    mangaId: mangaId,
+                    mangaDirectory: mangaDirectory,
+                    totalSize: totalSize,
+                    chapterCount: chapterCount,
+                    comicInfo: firstComicInfo,
+                    extraMangaKey: extraData?.mangaKey
+                ))
+            }
+        }
+
+        // Resolve library membership and fallback Core Data metadata in a single background context
+        if !scanned.isEmpty {
+            let scannedItems = scanned
+            let fallbackSources = Array(fallbackSourceIds)
+            let resolved: [DownloadedMangaInfo] = await CoreDataManager.shared.container.performBackgroundTask { context in
+                let libraryIds = CoreDataManager.shared.getLibraryMangaIds(context: context)
+
+                var mangaById: [MangaIdentifier: MangaObject] = [:]
+                var mangaByDirName: [String: [String: MangaObject]] = [:]
+                if !fallbackSources.isEmpty {
+                    let request = MangaObject.fetchRequest()
+                    request.predicate = NSPredicate(format: "sourceId IN %@", fallbackSources)
+                    if let objects = try? context.fetch(request) {
+                        mangaById.reserveCapacity(objects.count)
+                        for obj in objects {
+                            mangaById[obj.identifier] = obj
+                            let dirName = obj.id.directoryName
+                            if mangaByDirName[obj.sourceId]?[dirName] == nil {
+                                mangaByDirName[obj.sourceId, default: [:]][dirName] = obj
                             }
-                        },
-                        actualMangaId: extraData?.mangaKey ?? mangaId
-                    )
-                } else {
-                    await withCheckedContinuation { continuation in
-                        CoreDataManager.shared.container.performBackgroundTask { context in
-                            // First try direct lookup with the directory name
-                            var mangaObject = CoreDataManager.shared.getManga(
-                                mangaId: .init(sourceKey: sourceId, mangaKey: extraData?.mangaKey ?? mangaId),
-                                context: context
-                            )
-                            var isInLibrary = CoreDataManager.shared.hasLibraryManga(
-                                mangaId: .init(sourceKey: sourceId, mangaKey: extraData?.mangaKey ?? mangaId),
-                                context: context
-                            )
-
-                            // If not found, try to find a manga whose sanitized ID matches the directory name
-                            if mangaObject == nil {
-                                let allMangaForSource = CoreDataManager.shared.getManga(context: context)
-                                    .filter { $0.sourceId == sourceId }
-
-                                for candidateManga in allMangaForSource {
-                                    let candidateId = candidateManga.id
-                                    if candidateId.directoryName == mangaId {
-                                        mangaObject = candidateManga
-                                        isInLibrary = CoreDataManager.shared.hasLibraryManga(
-                                            mangaId: .init(sourceKey: sourceId, mangaKey: candidateId),
-                                            context: context
-                                        )
-                                        break
-                                    }
-                                }
-                            }
-
-                            let result = (
-                                title: mangaObject?.title,
-                                coverUrl: mangaObject?.cover,
-                                isInLibrary: isInLibrary,
-                                actualMangaId: mangaObject?.id ?? mangaId
-                            )
-                            continuation.resume(returning: result)
                         }
                     }
                 }
 
-                let downloadedMangaInfo = DownloadedMangaInfo(
-                    sourceId: sourceId,
-                    mangaId: mangaMetadata.actualMangaId, // Use the actual manga ID, not directory name
-                    directoryMangaId: mangaId, // Keep directory name for file access
-                    title: mangaMetadata.title,
-                    coverUrl: mangaMetadata.coverUrl,
-                    totalSize: totalSize,
-                    chapterCount: chapterCount,
-                    isInLibrary: mangaMetadata.isInLibrary
-                )
-
-                downloadedManga.append(downloadedMangaInfo)
+                return scannedItems.map { item in
+                    if let firstComicInfo = item.comicInfo {
+                        let actualMangaId = item.extraMangaKey ?? item.mangaId
+                        let id = MangaIdentifier(sourceKey: item.sourceId, mangaKey: actualMangaId)
+                        return DownloadedMangaInfo(
+                            sourceId: item.sourceId,
+                            mangaId: actualMangaId,
+                            directoryMangaId: item.mangaId,
+                            title: firstComicInfo.series,
+                            coverUrl: item.mangaDirectory.appendingPathComponent("cover.png").absoluteString,
+                            totalSize: item.totalSize,
+                            chapterCount: item.chapterCount,
+                            isInLibrary: libraryIds.contains(id)
+                        )
+                    } else {
+                        let lookupKey = item.extraMangaKey ?? item.mangaId
+                        let directId = MangaIdentifier(sourceKey: item.sourceId, mangaKey: lookupKey)
+                        let mangaObject = mangaById[directId] ?? mangaByDirName[item.sourceId]?[item.mangaId]
+                        let actualMangaId = mangaObject?.id ?? item.mangaId
+                        let actualId = MangaIdentifier(sourceKey: item.sourceId, mangaKey: actualMangaId)
+                        return DownloadedMangaInfo(
+                            sourceId: item.sourceId,
+                            mangaId: actualMangaId,
+                            directoryMangaId: item.mangaId,
+                            title: mangaObject?.title,
+                            coverUrl: mangaObject?.cover,
+                            totalSize: item.totalSize,
+                            chapterCount: item.chapterCount,
+                            isInLibrary: libraryIds.contains(actualId)
+                        )
+                    }
+                }
             }
+            downloadedManga = resolved
         }
 
         // Sort by source ID, then by title/manga ID
@@ -482,32 +540,48 @@ extension DownloadManager {
     /// Get downloaded chapters for a specific manga
     func getDownloadedChapters(for identifier: MangaIdentifier) async -> [DownloadedChapterInfo] {
         let mangaDirectory = cache.directory(for: identifier)
-        guard mangaDirectory.exists else { return [] }
-
-        let chapterDirectories = mangaDirectory.contents.filter {
-            ($0.isDirectory || $0.pathExtension == "cbz") && !$0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
+        let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .creationDateKey, .fileSizeKey]
+        guard let allEntries = try? FileManager.default.contentsOfDirectory(
+            at: mangaDirectory,
+            includingPropertiesForKeys: Array(resourceKeys),
+            options: []
+        ) else {
+            return []
         }
-        let failedDirectories = mangaDirectory.contentsIncludingHidden.filter {
-            $0.isDirectory && cache.hasFailureMarker(inTmpDirectory: $0)
+
+        var entries: [(url: URL, failed: Bool, isDirectory: Bool, creationDate: Date?, fileSize: Int64?)] = []
+        entries.reserveCapacity(allEntries.count)
+        for entry in allEntries {
+            let name = entry.lastPathComponent
+            let values = try? entry.resourceValues(forKeys: resourceKeys)
+            let isDir = values?.isDirectory == true
+            if name.hasPrefix(DownloadCache.tmpDirectoryPrefix) {
+                if isDir && cache.hasFailureMarker(inTmpDirectory: entry) {
+                    entries.append((entry, true, true, values?.creationDate, nil))
+                }
+            } else if !name.hasPrefix(".") && (isDir || entry.pathExtension == "cbz") {
+                let size = values?.isRegularFile == true ? values?.fileSize.map(Int64.init) : nil
+                entries.append((entry, false, isDir, values?.creationDate, size))
+            }
         }
 
         var chapters: [DownloadedChapterInfo] = []
-        let entries = chapterDirectories.map { ($0, false) } + failedDirectories.map { ($0, true) }
+        chapters.reserveCapacity(entries.count)
 
-        for (chapterDirectory, failed) in entries {
-            let chapterId = if failed {
-                String(chapterDirectory.lastPathComponent.dropFirst(DownloadCache.tmpDirectoryPrefix.count))
+        for entry in entries {
+            let chapterId = if entry.failed {
+                String(entry.url.lastPathComponent.dropFirst(DownloadCache.tmpDirectoryPrefix.count))
             } else {
-                chapterDirectory.deletingPathExtension().lastPathComponent
+                entry.url.deletingPathExtension().lastPathComponent
             }
-            let size = await calculateDirectorySize(chapterDirectory)
-
-            // Get directory creation date as download date
-            let attributes = try? FileManager.default.attributesOfItem(atPath: chapterDirectory.path)
-            let downloadDate = attributes?[.creationDate] as? Date
+            let size: Int64 = if let fileSize = entry.fileSize {
+                fileSize
+            } else {
+                await calculateDirectorySize(entry.url)
+            }
 
             // Try to load metadata from the chapter directory
-            let metadata = getComicInfo(in: chapterDirectory)
+            let metadata = getComicInfo(in: entry.url)
 
             let chapterInfo = DownloadedChapterInfo(
                 chapterId: chapterId,
@@ -515,8 +589,8 @@ extension DownloadManager {
                 chapterNumber: metadata?.number.flatMap { Float($0) },
                 volumeNumber: metadata?.volume.flatMap { Float($0) },
                 size: size,
-                downloadDate: downloadDate,
-                failed: failed,
+                downloadDate: entry.creationDate,
+                failed: entry.failed,
                 chapter: metadata?.toChapter()
             )
 
@@ -572,17 +646,16 @@ extension DownloadManager {
         }
     }
 
-    /// Load metadata from manga directory.
-    private func findComicInfo(in directory: URL) -> ComicInfo? {
-        // check for ComicInfo.xml in any subdirectory
-        for subdirectory in directory.contents where subdirectory.isDirectory || subdirectory.pathExtension == "cbz" {
+    /// Load metadata from scanned chapter entries.
+    private func findComicInfo(in chapterEntries: [URL]) -> ComicInfo? {
+        for entry in chapterEntries where entry.isDirectory || entry.pathExtension == "cbz" {
             do {
-                if directory.pathExtension == "cbz" {
-                    if let comicInfo = ComicInfo.load(from: directory) {
+                if entry.pathExtension == "cbz" {
+                    if let comicInfo = ComicInfo.load(from: entry) {
                         return comicInfo
                     }
                 } else {
-                    let xmlURL = subdirectory.appendingPathComponent("ComicInfo.xml")
+                    let xmlURL = entry.appendingPathComponent("ComicInfo.xml")
                     if xmlURL.exists {
                         let data = try Data(contentsOf: xmlURL)
                         if
