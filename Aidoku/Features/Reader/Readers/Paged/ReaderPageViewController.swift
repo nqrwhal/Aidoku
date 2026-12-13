@@ -211,6 +211,7 @@ class ReaderPageViewController: BaseObservingViewController {
         pageLoadGeneration += 1
         let generation = pageLoadGeneration
         pageLoadTask = Task { [weak self] in
+            guard !Task.isCancelled, self?.pageLoadGeneration == generation, self?.page == page else { return }
             let result = await pageView.setPage(page, sourceId: sourceId, skipProcessing: skipProcessing)
             guard let self, self.pageLoadGeneration == generation, !Task.isCancelled, self.page == page else { return }
             self.pageLoadTask = nil

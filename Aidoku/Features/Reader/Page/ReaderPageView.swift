@@ -139,6 +139,7 @@ class ReaderPageView: UIView {
 
 extension ReaderPageView {
     func setPage(_ page: Page, sourceId: String? = nil, skipProcessing: Bool = false) async -> Bool {
+        guard !Task.isCancelled else { return false }
         if self.currentPage != page {
             loadGeneration += 1
             imageTask?.cancel()
@@ -174,9 +175,9 @@ extension ReaderPageView {
                         }
                         return processed
                     }.value
-                    guard loadGeneration == generation, !Task.isCancelled, self.currentPage == page else { return false }
                 }
             }
+            guard loadGeneration == generation, !Task.isCancelled, self.currentPage == page else { return false }
             setPageImage(image)
             return true
         } else if let zipURL = page.zipURL, let url = URL(string: zipURL), let filePath = page.imageURL {
