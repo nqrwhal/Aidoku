@@ -76,10 +76,17 @@ final class LegacySourceRunner: AidokuRunner.Runner {
     }
 
     func getMangaUpdate(manga: AidokuRunner.Manga, needsDetails: Bool, needsChapters: Bool) async throws -> AidokuRunner.Manga {
-        let newManga = try await source.getMangaDetails(manga: Manga(sourceId: source.id, id: manga.key))
-        var result = newManga.toNew()
+        let legacyManga: Manga
+        var result: AidokuRunner.Manga
+        if needsDetails {
+            legacyManga = try await source.getMangaDetails(manga: Manga(sourceId: source.id, id: manga.key))
+            result = legacyManga.toNew()
+        } else {
+            legacyManga = manga.toOld()
+            result = manga
+        }
         if needsChapters {
-            let chapters = try await source.getChapterList(manga: newManga)
+            let chapters = try await source.getChapterList(manga: legacyManga)
             result.chapters = chapters.map { $0.toNew() }
         }
         return result

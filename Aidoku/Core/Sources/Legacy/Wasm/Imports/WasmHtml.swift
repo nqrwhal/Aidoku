@@ -115,10 +115,11 @@ extension WasmHtml {
     var select: (Int32, Int32, Int32) -> Int32 {
         { descriptor, selector, selectorLength in
             guard descriptor >= 0, selector >= 0 else { return -1 }
-            if let selectorString = self.globalStore.readString(offset: selector, length: selectorLength) {
-                if let object = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Element)?.select(selectorString) {
+            if let selectorString = self.globalStore.readString(offset: selector, length: selectorLength),
+               let value = self.globalStore.readStdValue(descriptor) {
+                if let object = try? (value as? SwiftSoup.Element)?.select(selectorString) {
                     return self.globalStore.storeStdValue(object)
-                } else if let object = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Elements)?.select(selectorString) {
+                } else if let object = try? (value as? SwiftSoup.Elements)?.select(selectorString) {
                     return self.globalStore.storeStdValue(object)
                 }
             }
@@ -129,12 +130,13 @@ extension WasmHtml {
     var attr: (Int32, Int32, Int32) -> Int32 {
         { descriptor, selector, selectorLength in
             guard descriptor >= 0, selectorLength > 0 else { return -1 }
-            if let selectorString = self.globalStore.readString(offset: selector, length: selectorLength) {
-                if let object = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Elements)?.attr(selectorString) {
+            if let selectorString = self.globalStore.readString(offset: selector, length: selectorLength),
+               let value = self.globalStore.readStdValue(descriptor) {
+                if let object = try? (value as? SwiftSoup.Elements)?.attr(selectorString) {
                     return self.globalStore.storeStdValue(object)
-                } else if let object = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Element)?.attr(selectorString) {
+                } else if let object = try? (value as? SwiftSoup.Element)?.attr(selectorString) {
                     return self.globalStore.storeStdValue(object)
-                 }
+                }
             }
             return -1
         }
@@ -246,12 +248,12 @@ extension WasmHtml {
 
     var text: (Int32) -> Int32 {
         { descriptor in
-            guard descriptor >= 0 else { return -1 }
-            if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Elements)?.text(trimAndNormaliseWhitespace: true) {
+            guard descriptor >= 0, let value = self.globalStore.readStdValue(descriptor) else { return -1 }
+            if let string = try? (value as? SwiftSoup.Elements)?.text(trimAndNormaliseWhitespace: true) {
                 return self.globalStore.storeStdValue(string)
-            } else if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Element)?.text(trimAndNormaliseWhitespace: true) {
+            } else if let string = try? (value as? SwiftSoup.Element)?.text(trimAndNormaliseWhitespace: true) {
                 return self.globalStore.storeStdValue(string)
-            } else if let string = self.globalStore.readStdValue(descriptor) as? String {
+            } else if let string = value as? String {
                 // https://github.com/scinfu/SwiftSoup/blob/02c63b7be50bda384f22c56c64d347231754a07e/Sources/String.swift#L84-L94
                 if !string.isEmpty {
                     let (firstChar, lastChar) = (string.first!, string.last!)
@@ -267,12 +269,12 @@ extension WasmHtml {
 
     var untrimmedText: (Int32) -> Int32 {
         { descriptor in
-            guard descriptor >= 0 else { return -1 }
-            if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Elements)?.text(trimAndNormaliseWhitespace: false) {
+            guard descriptor >= 0, let value = self.globalStore.readStdValue(descriptor) else { return -1 }
+            if let string = try? (value as? SwiftSoup.Elements)?.text(trimAndNormaliseWhitespace: false) {
                 return self.globalStore.storeStdValue(string)
-            } else if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Element)?.text(trimAndNormaliseWhitespace: false) {
+            } else if let string = try? (value as? SwiftSoup.Element)?.text(trimAndNormaliseWhitespace: false) {
                 return self.globalStore.storeStdValue(string)
-            } else if let string = self.globalStore.readStdValue(descriptor) as? String {
+            } else if let string = value as? String {
                 return self.globalStore.storeStdValue(string)
             }
             return -1
@@ -281,10 +283,10 @@ extension WasmHtml {
 
     var ownText: (Int32) -> Int32 {
         { descriptor in
-            guard descriptor >= 0 else { return -1 }
-            if let string = (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Element)?.ownText() {
+            guard descriptor >= 0, let value = self.globalStore.readStdValue(descriptor) else { return -1 }
+            if let string = (value as? SwiftSoup.Element)?.ownText() {
                 return self.globalStore.storeStdValue(string)
-            } else if let string = self.globalStore.readStdValue(descriptor) as? String {
+            } else if let string = value as? String {
                 return self.globalStore.storeStdValue(string)
             }
             return -1
@@ -293,10 +295,10 @@ extension WasmHtml {
 
     var data: (Int32) -> Int32 {
         { descriptor in
-            guard descriptor >= 0 else { return -1 }
-            if let string = (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Element)?.data() {
+            guard descriptor >= 0, let value = self.globalStore.readStdValue(descriptor) else { return -1 }
+            if let string = (value as? SwiftSoup.Element)?.data() {
                 return self.globalStore.storeStdValue(string)
-            } else if let string = self.globalStore.readStdValue(descriptor) as? String {
+            } else if let string = value as? String {
                 return self.globalStore.storeStdValue(string)
             }
             return -1
@@ -306,8 +308,8 @@ extension WasmHtml {
     var array: (Int32) -> Int32 {
         { descriptor in
             guard descriptor >= 0 else { return -1 }
-            if let array = (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Elements)?.array() {
-                return self.globalStore.storeStdValue(array)
+            if let elements = self.globalStore.readStdValue(descriptor) as? SwiftSoup.Elements {
+                return self.globalStore.storeStdValue(elements.array().map { $0 as Any? })
             }
             return -1
         }
@@ -315,10 +317,10 @@ extension WasmHtml {
 
     var html: (Int32) -> Int32 {
         { descriptor in
-            guard descriptor >= 0 else { return -1 }
-            if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Elements)?.html() {
+            guard descriptor >= 0, let value = self.globalStore.readStdValue(descriptor) else { return -1 }
+            if let string = try? (value as? SwiftSoup.Elements)?.html() {
                 return self.globalStore.storeStdValue(string)
-            } else if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Element)?.html() {
+            } else if let string = try? (value as? SwiftSoup.Element)?.html() {
                 return self.globalStore.storeStdValue(string)
             }
             return -1
@@ -327,10 +329,10 @@ extension WasmHtml {
 
     var outerHtml: (Int32) -> Int32 {
         { descriptor in
-            guard descriptor >= 0 else { return -1 }
-            if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Elements)?.outerHtml() {
+            guard descriptor >= 0, let value = self.globalStore.readStdValue(descriptor) else { return -1 }
+            if let string = try? (value as? SwiftSoup.Elements)?.outerHtml() {
                 return self.globalStore.storeStdValue(string)
-            } else if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Element)?.outerHtml() {
+            } else if let string = try? (value as? SwiftSoup.Element)?.outerHtml() {
                 return self.globalStore.storeStdValue(string)
             }
             return -1
@@ -339,12 +341,12 @@ extension WasmHtml {
 
     var escape: (Int32) -> Int32 {
         { descriptor in
-            guard descriptor >= 0 else { return -1 }
-            if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Elements)?.text() {
+            guard descriptor >= 0, let value = self.globalStore.readStdValue(descriptor) else { return -1 }
+            if let string = try? (value as? SwiftSoup.Elements)?.text() {
                 return self.globalStore.storeStdValue(Entities.escape(string))
-            } else if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Element)?.text() {
+            } else if let string = try? (value as? SwiftSoup.Element)?.text() {
                 return self.globalStore.storeStdValue(Entities.escape(string))
-            } else if let string = self.globalStore.readStdValue(descriptor) as? String {
+            } else if let string = value as? String {
                 return self.globalStore.storeStdValue(Entities.escape(string))
             }
             return -1
@@ -353,12 +355,12 @@ extension WasmHtml {
 
     var unescape: (Int32) -> Int32 {
         { descriptor in
-            guard descriptor >= 0 else { return -1 }
-            if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Elements)?.text() {
+            guard descriptor >= 0, let value = self.globalStore.readStdValue(descriptor) else { return -1 }
+            if let string = try? (value as? SwiftSoup.Elements)?.text() {
                 return self.globalStore.storeStdValue((try? Entities.unescape(string)) ?? string)
-            } else if let string = try? (self.globalStore.readStdValue(descriptor) as? SwiftSoup.Element)?.text() {
+            } else if let string = try? (value as? SwiftSoup.Element)?.text() {
                 return self.globalStore.storeStdValue((try? Entities.unescape(string)) ?? string)
-            } else if let string = self.globalStore.readStdValue(descriptor) as? String {
+            } else if let string = value as? String {
                 return self.globalStore.storeStdValue((try? Entities.unescape(string)) ?? string)
             }
             return -1

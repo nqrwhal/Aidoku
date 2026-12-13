@@ -6,10 +6,12 @@
 //
 
 import Foundation
+import Wasm3
 
 actor SourceActor {
 
     var source: Source
+    private var cachedFunctions: [String: Function] = [:]
 
     enum SourceError: Error {
         case missingValue
@@ -19,14 +21,23 @@ actor SourceActor {
         self.source = source
     }
 
+    private func findFunction(name: String) throws -> Function {
+        if let cached = cachedFunctions[name] {
+            return cached
+        }
+        let function = try source.globalStore.vm.findFunction(name: name)
+        cachedFunctions[name] = function
+        return function
+    }
+
     func initialize() throws {
-        try source.globalStore.vm.findFunction(name: "initialize").call()
+        try findFunction(name: "initialize").call()
     }
 
     func getMangaList(filters: [FilterBase], page: Int = 1) -> MangaPageResult {
         let filterDescriptor = source.globalStore.storeStdValue(filters)
 
-        let pageResultDescriptor: Int32 = (try? source.globalStore.vm.findFunction(name: "get_manga_list")
+        let pageResultDescriptor: Int32 = (try? findFunction(name: "get_manga_list")
             .call(filterDescriptor, Int32(page))) ?? -1
 
         let result = source.globalStore.readStdValue(pageResultDescriptor) as? MangaPageResult ?? MangaPageResult(manga: [], hasNextPage: false)
@@ -39,7 +50,7 @@ actor SourceActor {
     func getMangaListing(listing: Listing, page: Int = 1) -> MangaPageResult {
         let listingDescriptor = source.globalStore.storeStdValue(listing)
 
-        let pageResultDescriptor: Int32 = (try? source.globalStore.vm.findFunction(name: "get_manga_listing")
+        let pageResultDescriptor: Int32 = (try? findFunction(name: "get_manga_listing")
             .call(listingDescriptor, Int32(page))) ?? -1
 
         let result = source.globalStore.readStdValue(pageResultDescriptor) as? MangaPageResult ?? MangaPageResult(manga: [], hasNextPage: false)
@@ -52,7 +63,7 @@ actor SourceActor {
     func getMangaDetails(manga: Manga) throws -> Manga {
         let mangaDescriptor = source.globalStore.storeStdValue(manga)
 
-        let resultMangaDescriptor: Int32 = (try? source.globalStore.vm.findFunction(name: "get_manga_details")
+        let resultMangaDescriptor: Int32 = (try? findFunction(name: "get_manga_details")
             .call(mangaDescriptor)) ?? -1
 
         let manga = source.globalStore.readStdValue(resultMangaDescriptor) as? Manga
@@ -70,7 +81,7 @@ actor SourceActor {
         source.globalStore.chapterCounter = 0
         source.globalStore.currentManga = manga.id
 
-        let chapterListDescriptor: Int32 = (try? source.globalStore.vm.findFunction(name: "get_chapter_list").call(mangaDescriptor)) ?? -1
+        let chapterListDescriptor: Int32 = (try? findFunction(name: "get_chapter_list").call(mangaDescriptor)) ?? -1
 
         source.globalStore.chapterCounter = 0
 
@@ -88,16 +99,17 @@ actor SourceActor {
     func getPageList(chapter: Chapter) -> [Page] {
         let chapterDescriptor = source.globalStore.storeStdValue(chapter)
 
-        let pageListDescriptor: Int32 = (try? source.globalStore.vm.findFunction(name: "get_page_list")
+        let pageListDescriptor: Int32 = (try? findFunction(name: "get_page_list")
             .call(chapterDescriptor)) ?? -1
 
         var pages = source.globalStore.readStdValue(pageListDescriptor) as? [Page] ?? []
         source.globalStore.removeStdValue(pageListDescriptor)
         source.globalStore.removeStdValue(chapterDescriptor)
 
+        let pageLanguage = chapter.lang.isEmpty ? source.languages.first?.code : chapter.lang
         for i in 0..<pages.count {
             pages[i].chapterId = chapter.id
-            pages[i].language = chapter.lang.isEmpty ? source.languages.first?.code : chapter.lang
+            pages[i].language = pageLanguage
         }
 
         return pages
@@ -118,7 +130,7 @@ actor SourceActor {
         }
         source.globalStore.requests[request.id] = request
 
-        try? source.globalStore.vm.findFunction(name: "modify_image_request").call(Int32(request.id))
+        try? findFunction(name: "modify_image_request").call(Int32(request.id))
 
         guard let request = source.globalStore.requests[request.id] else { throw SourceError.missingValue }
 
@@ -130,7 +142,7 @@ actor SourceActor {
     func handleUrl(url: String) throws -> DeepLink {
         let urlDescriptor = source.globalStore.storeStdValue(url)
 
-        let deepLinkDescriptor: Int32 = (try? source.globalStore.vm.findFunction(name: "handle_url").call(urlDescriptor)) ?? -1
+        let deepLinkDescriptor: Int32 = (try? findFunction(name: "handle_url").call(urlDescriptor)) ?? -1
 
         let deepLink = source.globalStore.readStdValue(deepLinkDescriptor) as? DeepLink
         source.globalStore.removeStdValue(deepLinkDescriptor)
@@ -148,7 +160,7 @@ actor SourceActor {
     func handleNotification(notification: String) {
         let notificationDescriptor = source.globalStore.storeStdValue(notification)
 
-        try? source.globalStore.vm.findFunction(name: "handle_notification").call(notificationDescriptor)
+        try? findFunction(name: "handle_notification").call(notificationDescriptor)
 
         source.globalStore.removeStdValue(notificationDescriptor)
     }

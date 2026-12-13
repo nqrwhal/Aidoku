@@ -42,6 +42,28 @@ class WasmGlobalStore {
     func removeStdValue(_ descriptor: Int32) {
         stdDescriptors.removeValue(forKey: descriptor)
     }
+
+    func mutateStdArray(_ descriptor: Int32, _ body: (inout [Any?]) -> Void) {
+        guard var entry = stdDescriptors.removeValue(forKey: descriptor) else { return }
+        if var array = entry as? [Any?] {
+            entry = nil
+            body(&array)
+            stdDescriptors[descriptor] = array
+        } else {
+            stdDescriptors.updateValue(entry, forKey: descriptor)
+        }
+    }
+
+    func mutateStdObject(_ descriptor: Int32, _ body: (inout [String: Any?]) -> Void) {
+        guard var entry = stdDescriptors.removeValue(forKey: descriptor) else { return }
+        if var object = entry as? [String: Any?] {
+            entry = nil
+            body(&object)
+            stdDescriptors[descriptor] = object
+        } else {
+            stdDescriptors.updateValue(entry, forKey: descriptor)
+        }
+    }
 }
 
 // MARK: - Memory R/W

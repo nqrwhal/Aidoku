@@ -25,7 +25,7 @@ class WasmJson {
 
             if let data = self.globalStore.readData(offset: data, length: size),
                let json = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed),
-               json is [String: Any?] || json is [Any?] {
+               json is NSDictionary || json is NSArray || json is [String: Any?] || json is [Any?] {
                 return self.globalStore.storeStdValue(json)
             }
 
