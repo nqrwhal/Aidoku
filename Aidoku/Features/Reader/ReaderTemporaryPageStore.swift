@@ -12,6 +12,7 @@ import ZIPFoundation
 actor ReaderTemporaryPageStore {
     private static let sessionsDirectory = FileManager.default.cachesDirectory
         .appendingPathComponent("ReaderSessions", isDirectory: true)
+    private static let cleanupPrefix = "ReaderSessions-cleanup-"
 
     private let directory: URL
 
@@ -157,16 +158,42 @@ actor ReaderTemporaryPageStore {
 
     static func removeAllSessions() {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: sessionsDirectory.path) else { return }
-        let trashURL = fm.cachesDirectory.appendingPathComponent("ReaderSessions-cleanup-\(UUID().uuidString)", isDirectory: true)
-        do {
-            try fm.moveItem(at: sessionsDirectory, to: trashURL)
-            Task.detached(priority: .utility) {
-                try? FileManager.default.removeItem(at: trashURL)
+        let cachesDir = fm.cachesDirectory
+        var urlsToDelete: [URL] = []
+
+        if fm.fileExists(atPath: sessionsDirectory.path) {
+            let trashURL = cachesDir.appendingPathComponent("\(cleanupPrefix)\(UUID().uuidString)", isDirectory: true)
+            do {
+                try fm.moveItem(at: sessionsDirectory, to: trashURL)
+                urlsToDelete.append(trashURL)
+            } catch {
+                // Rename failed: capture only pre-existing session entries before returning
+                // so a reader opened after startup cannot lose its active session directory.
+                if let existingEntries = try? fm.contentsOfDirectory(
+                    at: sessionsDirectory,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                ) {
+                    urlsToDelete.append(contentsOf: existingEntries)
+                }
             }
-        } catch {
-            Task.detached(priority: .utility) {
-                try? FileManager.default.removeItem(at: sessionsDirectory)
+        }
+
+        let capturedURLs = urlsToDelete
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            var targets = Set(capturedURLs.map(\.standardizedFileURL))
+            if let cacheEntries = try? fm.contentsOfDirectory(
+                at: cachesDir,
+                includingPropertiesForKeys: nil,
+                options: []
+            ) {
+                for entry in cacheEntries where entry.lastPathComponent.hasPrefix(cleanupPrefix) {
+                    targets.insert(entry.standardizedFileURL)
+                }
+            }
+            for url in targets {
+                try? fm.removeItem(at: url)
             }
         }
     }
