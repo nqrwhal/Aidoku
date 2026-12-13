@@ -405,4 +405,89 @@ extension CoreDataManager {
         }
         return (try? context.count(for: request)) ?? 0
     }
+
+    /// Batch-compute read chapter counts for a set of manga using a single grouped query.
+    func readCounts(
+        for mangaIds: [MangaIdentifier],
+        filtersByManga: [MangaIdentifier: (lang: String?, scanlators: [String]?)]? = nil,
+        context: NSManagedObjectContext
+    ) -> [MangaIdentifier: Int] {
+        guard !mangaIds.isEmpty else { return [:] }
+
+        let targetSet = Set(mangaIds)
+
+        if targetSet.count <= 5 {
+            var counts: [MangaIdentifier: Int] = Dictionary(minimumCapacity: targetSet.count)
+            for mangaId in targetSet {
+                let filters: (lang: String?, scanlators: [String]?)
+                if let provided = filtersByManga?[mangaId] {
+                    filters = provided
+                } else {
+                    let fetched = getMangaChapterFilters(mangaId: mangaId, context: context)
+                    filters = (fetched.language, fetched.scanlators)
+                }
+                counts[mangaId] = readCount(
+                    mangaId: mangaId,
+                    lang: filters.lang,
+                    scanlators: filters.scanlators,
+                    context: context
+                )
+            }
+            return counts
+        }
+
+        let resolvedFilters: [MangaIdentifier: (lang: String?, scanlators: Set<String>?)]
+        if let filtersByManga {
+            var map: [MangaIdentifier: (lang: String?, scanlators: Set<String>?)] = [:]
+            for (id, filter) in filtersByManga where filter.lang != nil || filter.scanlators != nil {
+                map[id] = (filter.lang, filter.scanlators.map(Set.init))
+            }
+            resolvedFilters = map
+        } else {
+            resolvedFilters = getMangaChapterFiltersBatch(for: targetSet, context: context)
+        }
+
+        let countExpression = NSExpressionDescription()
+        countExpression.name = "readCount"
+        countExpression.expression = NSExpression(
+            forFunction: "count:",
+            arguments: [NSExpression(forKeyPath: "id")]
+        )
+        countExpression.expressionResultType = .integer64AttributeType
+
+        let request = NSFetchRequest<NSDictionary>(entityName: "Chapter")
+        request.resultType = .dictionaryResultType
+        request.predicate = NSPredicate(format: "history != nil AND history.completed == true")
+        request.propertiesToGroupBy = ["sourceId", "mangaId", "lang", "scanlator"]
+        request.propertiesToFetch = ["sourceId", "mangaId", "lang", "scanlator", countExpression]
+
+        var counts: [MangaIdentifier: Int] = Dictionary(minimumCapacity: targetSet.count)
+        guard let rows = try? context.fetch(request) else { return counts }
+
+        for row in rows {
+            guard
+                let sourceId = row["sourceId"] as? String,
+                let mangaId = row["mangaId"] as? String,
+                let count = (row["readCount"] as? NSNumber)?.intValue
+            else { continue }
+            let identifier = MangaIdentifier(sourceKey: sourceId, mangaKey: mangaId)
+            guard targetSet.contains(identifier) else { continue }
+
+            if let filter = resolvedFilters[identifier] {
+                if let lang = filter.lang, (row["lang"] as? String) != lang {
+                    continue
+                }
+                if let scanlators = filter.scanlators {
+                    if let scanlator = row["scanlator"] as? String {
+                        guard scanlators.contains(scanlator) else { continue }
+                    } else {
+                        guard scanlators.contains("") else { continue }
+                    }
+                }
+            }
+            counts[identifier, default: 0] += count
+        }
+
+        return counts
+    }
 }

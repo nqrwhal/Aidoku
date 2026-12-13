@@ -63,13 +63,11 @@ actor MangaManager {
         let sorted = sortAscending ? chapters : chapters.reversed()
 
         return sorted.first(where: { chapter in
-            let identifier = ChapterIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: chapter.key)
-            let isDownloaded = DownloadManager.shared.getDownloadStatus(for: identifier) == .finished
-            let isUnlocked = !chapter.locked || isDownloaded
             let history = readingHistory[chapter.id]
-            let isCompleted = history?.page ?? 0 == -1
-
-            return isUnlocked && !isCompleted
+            guard history?.page != -1 else { return false }
+            if !chapter.locked { return true }
+            let identifier = ChapterIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: chapter.key)
+            return DownloadManager.shared.getDownloadStatus(for: identifier) == .finished
         })
     }
 
@@ -79,9 +77,13 @@ actor MangaManager {
         fallbackChapters: [AidokuRunner.Chapter]? = nil,
         fetchIfNeeded: Bool = false
     ) async -> (chapters: [AidokuRunner.Chapter], nextChapter: AidokuRunner.Chapter?) {
-        let readingHistory = await CoreDataManager.shared.getReadingHistory(mangaId: mangaId)
-        var chapters = await CoreDataManager.shared.getChapters(mangaId: mangaId)
-            .map { $0.toNew() }
+        let (readingHistory, storedChapters, filters) = await CoreDataManager.shared.container.performBackgroundTask { context in
+            let history = CoreDataManager.shared.getReadingHistory(mangaId: mangaId, context: context)
+            let chapters = CoreDataManager.shared.getChapters(mangaId: mangaId, context: context).map { $0.toNewChapter() }
+            let filters = CoreDataManager.shared.getMangaChapterFilters(mangaId: mangaId, context: context)
+            return (history, chapters, filters)
+        }
+        var chapters = storedChapters
 
         // chapters are only stored for manga in the library, so fall back to the ones we have loaded
         if chapters.isEmpty {
@@ -98,12 +100,6 @@ actor MangaManager {
             }
         }
 
-        let filters = await CoreDataManager.shared.container.performBackgroundTask { context in
-            CoreDataManager.shared.getMangaChapterFilters(
-                mangaId: mangaId,
-                context: context
-            )
-        }
         let sortOption = ChapterSortOption(flags: filters.flags)
         let sortAscending = filters.flags & ChapterFlagMask.sortAscending != 0
 
@@ -466,68 +462,6 @@ extension MangaManager {
         scheduleLibraryRefresh()
     }
 
-    /// Check if a manga should skip updating based on skip options.
-    private nonisolated func shouldSkip(
-        manga: Manga,
-        options: [String],
-        excludedCategories: [String] = [],
-        loadedSourceKeys: Set<String>,
-        context: NSManagedObjectContext
-    ) -> Bool {
-        // update strategy is never
-        if manga.updateStrategy == .never {
-            return true
-        }
-        // next update time hasn't been reached
-        if let nextUpdateTime = manga.nextUpdateTime {
-            if nextUpdateTime > Date() {
-                return true
-            }
-        }
-        // source is missing
-        if !loadedSourceKeys.contains(manga.sourceId) {
-            return true
-        }
-        // completed
-        if options.contains("completed") && manga.status == .completed {
-            return true
-        }
-        // has unread chapters
-        if options.contains("hasUnread") && CoreDataManager.shared.unreadCount(
-            mangaId: manga.identifier,
-            lang: manga.langFilter,
-            scanlators: manga.scanlatorFilter,
-            context: context
-        ) > 0 {
-            return true
-        }
-        // has no read chapters
-        if options.contains("notStarted") && CoreDataManager.shared.readCount(
-            mangaId: manga.identifier,
-            lang: manga.langFilter,
-            scanlators: manga.scanlatorFilter,
-            context: context
-        ) == 0 {
-            return true
-        }
-
-        if !excludedCategories.isEmpty {
-            // check if excluded via category
-            let categories = CoreDataManager.shared.getCategories(
-                mangaId: manga.identifier,
-                context: context
-            ).compactMap { $0.title }
-
-            if !categories.isEmpty {
-                if excludedCategories.contains(where: categories.contains) {
-                    return true
-                }
-            }
-        }
-
-        return false
-    }
-
     private func doLibraryRefresh(
         category: String?,
         skipReachabilityCheck: Bool,
@@ -542,16 +476,6 @@ extension MangaManager {
         // process failed tracker updates first
         await TrackerManager.shared.processPendingUpdates()
 
-        // fetch all library items from db
-        let allManga = await CoreDataManager.shared.container.performBackgroundTask { context in
-            CoreDataManager.shared.getLibraryManga(category: category, context: context).compactMap { $0.manga?.toManga() }
-        }
-
-        // ensure there are manga to update
-        guard !allManga.isEmpty else {
-            return
-        }
-
         // check if connected to wi-fi
         if
             !skipReachabilityCheck,
@@ -561,26 +485,84 @@ extension MangaManager {
             return
         }
 
-        let skipOptions = forceAll ? [] : AppSettings.library.skipTitles.get()
-        let excludedCategories = forceAll ? [] : AppSettings.library.excludedUpdateCategories.get().filter { $0 != category }
+        let skipOptions = Set(forceAll ? [] : AppSettings.library.skipTitles.get())
+        let excludedCategories = Set(forceAll ? [] : AppSettings.library.excludedUpdateCategories.get().filter { $0 != category })
         let updateMetadata = forceAll || AppSettings.library.refreshMetadata.get()
-
-        await refreshStarted?()
-
         let allLoadedSourceKeys = await Set(SourceManager.shared.getLoadedSources().map { $0.key })
 
-        // filter items that we should skip
-        let filteredManga = await CoreDataManager.shared.container.performBackgroundTask { context in
-            allManga.filter { manga in
-                !self.shouldSkip(
-                    manga: manga,
-                    options: skipOptions,
-                    excludedCategories: excludedCategories,
-                    loadedSourceKeys: allLoadedSourceKeys,
+        // fetch library items and filter skipped titles in a single background context with batched queries
+        let (hasAnyManga, filteredManga) = await CoreDataManager.shared.container.performBackgroundTask { context -> (Bool, [Manga]) in
+            let libraryObjects = CoreDataManager.shared.getLibraryManga(
+                category: category,
+                prefetchCategories: !excludedCategories.isEmpty,
+                context: context
+            )
+            guard !libraryObjects.isEmpty else { return (false, []) }
+
+            let now = Date()
+            let skipCompleted = skipOptions.contains("completed")
+            let skipHasUnread = skipOptions.contains("hasUnread")
+            let skipNotStarted = skipOptions.contains("notStarted")
+            let checkCategories = !excludedCategories.isEmpty
+
+            // First pass: cheap in-memory filters (avoids computing chapter counts for already-skipped manga)
+            var candidates: [Manga] = []
+            candidates.reserveCapacity(libraryObjects.count)
+            for libraryObject in libraryObjects {
+                guard let mangaObject = libraryObject.manga else { continue }
+                let manga = mangaObject.toManga()
+                if manga.updateStrategy == .never { continue }
+                if let nextUpdateTime = manga.nextUpdateTime, nextUpdateTime > now { continue }
+                if !allLoadedSourceKeys.contains(manga.sourceId) { continue }
+                if skipCompleted && manga.status == .completed { continue }
+                if checkCategories, let categories = libraryObject.categories?.allObjects as? [CategoryObject] {
+                    if categories.contains(where: { $0.title.map { excludedCategories.contains($0) } ?? false }) {
+                        continue
+                    }
+                }
+                candidates.append(manga)
+            }
+
+            guard !candidates.isEmpty else { return (true, []) }
+
+            var filtersByManga: [MangaIdentifier: (lang: String?, scanlators: [String]?)]?
+            if skipHasUnread || skipNotStarted {
+                var map: [MangaIdentifier: (lang: String?, scanlators: [String]?)] = Dictionary(minimumCapacity: candidates.count)
+                for manga in candidates where manga.langFilter != nil || manga.scanlatorFilter != nil {
+                    map[manga.identifier] = (manga.langFilter, manga.scanlatorFilter)
+                }
+                filtersByManga = map
+            }
+
+            if skipHasUnread {
+                let candidateIds = candidates.map(\.identifier)
+                let unreadCounts = CoreDataManager.shared.unreadCounts(
+                    for: candidateIds,
+                    filtersByManga: filtersByManga,
                     context: context
                 )
+                candidates = candidates.filter { (unreadCounts[$0.identifier] ?? 0) == 0 }
             }
+
+            if skipNotStarted && !candidates.isEmpty {
+                let candidateIds = candidates.map(\.identifier)
+                let readCounts = CoreDataManager.shared.readCounts(
+                    for: candidateIds,
+                    filtersByManga: filtersByManga,
+                    context: context
+                )
+                candidates = candidates.filter { (readCounts[$0.identifier] ?? 0) > 0 }
+            }
+
+            return (true, candidates)
         }
+
+        // ensure there are manga to update
+        guard hasAnyManga else {
+            return
+        }
+
+        await refreshStarted?()
 
         let total = filteredManga.count
         var completed = 0
@@ -641,11 +623,28 @@ extension MangaManager {
                     if !newChapters.isEmpty {
                         // add manga updates
                         let scanlatorFilter = mangaObject.scanlatorFilter ?? []
-                        for chapter in newChapters
-                        where
+                        let matchingNewChapters = newChapters.filter { chapter in
                             mangaObject.langFilter != nil ? chapter.lang == mangaObject.langFilter : true
-                            && !scanlatorFilter.isEmpty ? scanlatorFilter.contains(chapter.scanlator ?? "") : true
-                        {
+                                && !scanlatorFilter.isEmpty ? scanlatorFilter.contains(chapter.scanlator ?? "") : true
+                        }
+                        if matchingNewChapters.count > 1 {
+                            let existingUpdateIds = CoreDataManager.shared.existingMangaUpdateChapterIds(
+                                mangaId: mangaId,
+                                chapterIds: matchingNewChapters.map(\.id),
+                                context: context
+                            )
+                            for chapter in matchingNewChapters {
+                                if !existingUpdateIds.contains(chapter.id) {
+                                    CoreDataManager.shared.createMangaUpdate(
+                                        mangaId: mangaId,
+                                        chapterObject: chapter,
+                                        skipExistenceCheck: true,
+                                        context: context
+                                    )
+                                }
+                                notifiableCount += 1
+                            }
+                        } else if let chapter = matchingNewChapters.first {
                             CoreDataManager.shared.createMangaUpdate(
                                 mangaId: mangaId,
                                 chapterObject: chapter,

@@ -86,9 +86,10 @@ extension CoreDataManager {
     func createMangaUpdate(
         mangaId: MangaIdentifier,
         chapterObject: ChapterObject,
+        skipExistenceCheck: Bool = false,
         context: NSManagedObjectContext
     ) {
-        if hasMangaUpdate(
+        if !skipExistenceCheck, hasMangaUpdate(
             chapterId: .init(
                 sourceKey: mangaId.sourceKey,
                 mangaKey: mangaId.mangaKey,
