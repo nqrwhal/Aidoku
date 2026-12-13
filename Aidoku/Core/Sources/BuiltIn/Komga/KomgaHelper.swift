@@ -9,6 +9,37 @@ import AidokuRunner
 import Foundation
 
 struct KomgaHelper: Sendable {
+    private static let isoEncodeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        return formatter
+    }()
+
+    private static let isoDecodeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = if #available(iOS 16.0, macOS 13.0, *) {
+            .gmt
+        } else {
+            .init(secondsFromGMT: 0)
+        }
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        return formatter
+    }()
+
+    private static let dateOnlyDecodeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = if #available(iOS 16.0, macOS 13.0, *) {
+            .gmt
+        } else {
+            .init(secondsFromGMT: 0)
+        }
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
     let sourceKey: String
 
     func getAuthorizationHeader() -> String? {
@@ -69,15 +100,7 @@ struct KomgaHelper: Sendable {
         allBaseUrls.append(mainUrl)
         allBaseUrls.append(contentsOf: mirrors.filter { $0 != lastWorkingMirror })
 
-        let session = if !mirrors.isEmpty {
-            URLSession(configuration: {
-                let config = URLSessionConfiguration.default
-                config.timeoutIntervalForRequest = 5 // time out requests after 5s so we can try next mirror
-                return config
-            }())
-        } else {
-            URLSession.shared
-        }
+        let session = mirrors.isEmpty ? URLSession.shared : URLSession.withTimeoutInterval(5)
 
         func doRequest(baseUrl: URL) async throws(SourceError) -> T {
             guard let url = URL(string: path, relativeTo: baseUrl) else {
@@ -91,9 +114,7 @@ struct KomgaHelper: Sendable {
                 let encoder = JSONEncoder()
                 encoder.dateEncodingStrategy = .custom({ date, encoder in
                     var container = encoder.singleValueContainer()
-                    let formatter = DateFormatter()
-                    formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
-                    try container.encode(formatter.string(from: date))
+                    try container.encode(Self.isoEncodeFormatter.string(from: date))
                 })
                 request.httpBody = try? encoder.encode(body)
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -108,19 +129,9 @@ struct KomgaHelper: Sendable {
             decoder.dateDecodingStrategy = .custom({ decoder in
                 let container = try decoder.singleValueContainer()
                 let string = try container.decode(String.self)
-                let formatter = DateFormatter()
-                formatter.timeZone = if #available(iOS 16.0, macOS 13.0, *) {
-                    .gmt
-                } else {
-                    .init(secondsFromGMT: 0)
-                }
-                formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
-                var date = formatter.date(from: string)
-                if date == nil {
-                    formatter.dateFormat = "yyyy-MM-dd"
-                    date = formatter.date(from: string)
-                }
-                return date ?? .distantPast
+                return Self.isoDecodeFormatter.date(from: string)
+                    ?? Self.dateOnlyDecodeFormatter.date(from: string)
+                    ?? .distantPast
             })
             if let result = try? decoder.decode(T.self, from: data) as T? {
                 return result

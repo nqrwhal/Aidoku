@@ -9,6 +9,13 @@ import AidokuRunner
 import Foundation
 
 struct SuwayomiHelper: Sendable {
+    private static let errorsKeyBytes = Data("\"errors\"".utf8)
+    private static let noRedirectSession = URLSession(
+        configuration: .ephemeral,
+        delegate: NoRedirectDelegate(),
+        delegateQueue: nil
+    )
+
     let sourceKey: String
 
     func authorize(request: inout URLRequest) {
@@ -65,6 +72,10 @@ struct SuwayomiHelper: Sendable {
     }
 
     private static func hasUnauthorizedError(_ data: Data) -> Bool {
+        // Fast byte check skips full JSON decode on normal GraphQL responses without an "errors" field.
+        guard data.range(of: errorsKeyBytes) != nil else {
+            return false
+        }
         guard let response = try? JSONDecoder().decode(SuwayomiGraphQLErrorResponse.self, from: data) else {
             return false
         }
@@ -105,11 +116,7 @@ struct SuwayomiHelper: Sendable {
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
 
         guard
-            let (_, response) = try? await URLSession(
-                configuration: .ephemeral,
-                delegate: NoRedirectDelegate(),
-                delegateQueue: nil
-            ).data(for: request),
+            let (_, response) = try? await Self.noRedirectSession.data(for: request),
             let httpResponse = response as? HTTPURLResponse,
             (200..<400).contains(httpResponse.statusCode)
         else {
@@ -374,11 +381,7 @@ extension SuwayomiHelper {
     }
 
     private static func send(_ request: URLRequest, followRedirects: Bool = true) async -> SuwayomiResponse {
-        let session = if followRedirects {
-            URLSession.shared
-        } else {
-            URLSession(configuration: .ephemeral, delegate: NoRedirectDelegate(), delegateQueue: nil)
-        }
+        let session = followRedirects ? URLSession.shared : noRedirectSession
 
         guard
             let (data, response) = try? await session.data(for: request),

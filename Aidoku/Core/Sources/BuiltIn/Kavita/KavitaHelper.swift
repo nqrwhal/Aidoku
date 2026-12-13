@@ -73,15 +73,7 @@ struct KavitaHelper: Sendable {
         allBaseUrls.append(mainUrl)
         allBaseUrls.append(contentsOf: mirrors.filter { $0 != lastWorkingMirror })
 
-        let session = if !mirrors.isEmpty {
-            URLSession(configuration: {
-                let config = URLSessionConfiguration.default
-                config.timeoutIntervalForRequest = 5 // time out requests after 5s so we can try next mirror
-                return config
-            }())
-        } else {
-            URLSession.shared
-        }
+        let session = mirrors.isEmpty ? URLSession.shared : URLSession.withTimeoutInterval(5)
 
         func doRequest(baseUrl: URL) async throws(SourceError) -> T? {
             guard let url = URL(string: path, relativeTo: baseUrl) else {

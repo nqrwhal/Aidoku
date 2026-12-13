@@ -39,9 +39,19 @@ extension URLSession {
 }
 
 extension URLSession {
+    private static let timeoutSessionsLock = NSLock()
+    private static var timeoutSessions: [TimeInterval: URLSession] = [:]
+
     static func withTimeoutInterval(_ interval: TimeInterval) -> URLSession {
+        timeoutSessionsLock.lock()
+        defer { timeoutSessionsLock.unlock() }
+        if let existing = timeoutSessions[interval] {
+            return existing
+        }
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
-        return URLSession(configuration: config)
+        config.timeoutIntervalForRequest = interval
+        let session = URLSession(configuration: config)
+        timeoutSessions[interval] = session
+        return session
     }
 }

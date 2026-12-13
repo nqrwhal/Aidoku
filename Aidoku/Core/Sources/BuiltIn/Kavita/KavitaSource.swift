@@ -569,11 +569,7 @@ actor KavitaSourceRunner: Runner {
             let enabled: Bool
             let providerName: String
         }
-        let session = URLSession(configuration: {
-            let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = 5 // time out requests after 5s
-            return config
-        }())
+        let session = URLSession.withTimeoutInterval(5)
         let response: OIDCResponse? = try? await session.object(from: oidcCheckUrl)
         guard let response else { return settings }
 

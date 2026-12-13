@@ -547,21 +547,33 @@ extension SuwayomiSourceRunner {
 
     private func sort(_ nodes: [SuwayomiMangaNode], sort: (option: SortOption, ascending: Bool)?) -> [SuwayomiMangaNode] {
         guard let sort else { return nodes }
-        let result = switch sort.option {
+        let ascending = sort.ascending
+        switch sort.option {
             case .totalChapters:
-                nodes.sorted { ($0.chapters?.totalCount ?? 0) < ($1.chapters?.totalCount ?? 0) }
-            case .latestUploadedChapter:
-                nodes.sorted {
-                    ($0.latestUploadedChapter?.uploadDate.flatMap(Int.init) ?? 0) < ($1.latestUploadedChapter?.uploadDate.flatMap(Int.init) ?? 0)
+                return nodes.sorted {
+                    let lhs = $0.chapters?.totalCount ?? 0
+                    let rhs = $1.chapters?.totalCount ?? 0
+                    return ascending ? lhs < rhs : lhs > rhs
                 }
+            case .latestUploadedChapter:
+                return nodes
+                    .map { ($0, $0.latestUploadedChapter?.uploadDate.flatMap(Int.init) ?? 0) }
+                    .sorted { ascending ? $0.1 < $1.1 : $0.1 > $1.1 }
+                    .map(\.0)
             case .recentlyRead:
-                nodes.sorted { ($0.lastReadChapter?.lastReadAt.flatMap(Int.init) ?? 0) < ($1.lastReadChapter?.lastReadAt.flatMap(Int.init) ?? 0) }
+                return nodes
+                    .map { ($0, $0.lastReadChapter?.lastReadAt.flatMap(Int.init) ?? 0) }
+                    .sorted { ascending ? $0.1 < $1.1 : $0.1 > $1.1 }
+                    .map(\.0)
             case .unreadChapters:
-                nodes.sorted { ($0.unreadCount ?? 0) < ($1.unreadCount ?? 0) }
+                return nodes.sorted {
+                    let lhs = $0.unreadCount ?? 0
+                    let rhs = $1.unreadCount ?? 0
+                    return ascending ? lhs < rhs : lhs > rhs
+                }
             default:
-                nodes
+                return ascending ? nodes : Array(nodes.reversed())
         }
-        return sort.ascending ? result : Array(result.reversed())
     }
 
     struct FilterItem {

@@ -183,18 +183,24 @@ actor KomgaSourceRunner: Runner {
                 lastWorkingMirror: &lastWorkingMirrorCopy
             )
 
+            let useChapters = UserDefaults.standard.bool(forKey: "\(sourceKey).useChapters")
+            let chapterBaseUrl = lastWorkingMirrorCopy ?? baseUrl
             manga.chapters = chapters.content
                 .filter { $0.media.mediaProfile != "EPUB" || $0.media.epubDivinaCompatible } // can't read epubs (yet?)
                 .map {
                     $0.intoChapter(
-                        baseUrl: lastWorkingMirrorCopy ?? baseUrl,
-                        useChapters: UserDefaults.standard.bool(forKey: "\(sourceKey).useChapters")
+                        baseUrl: chapterBaseUrl,
+                        useChapters: useChapters
                     )
                 }
         }
 
         return manga
     }
+
+    private static let supportedImageMimeTypes: Set<String> = [
+        "image/jpeg", "image/png", "image/gif", "image/webp"
+    ]
 
     func getPageList(manga: AidokuRunner.Manga, chapter: AidokuRunner.Chapter) async throws -> [AidokuRunner.Page] {
         var lastWorkingMirrorCopy = lastWorkingMirror
@@ -214,11 +220,7 @@ actor KomgaSourceRunner: Runner {
         let pageBaseUrl = URL(string: "api/v1/books/\(chapter.id)/pages/", relativeTo: baseUrl)
 
         return pages.compactMap { page in
-            let convert = if !["image/jpeg", "image/png", "image/gif", "image/webp"].contains(page.mediaType) {
-                "?convert=png"
-            } else {
-                ""
-            }
+            let convert = Self.supportedImageMimeTypes.contains(page.mediaType) ? "" : "?convert=png"
             let url = URL(string: "\(page.number)\(convert)", relativeTo: pageBaseUrl)
             return url.flatMap {
                 .init(content: .url(url: $0))
@@ -873,47 +875,57 @@ extension KomgaSourceRunner {
         baseUrl: URL,
         isBookBased: Bool
     ) async throws -> [HomeComponent.Value.Link] {
-        var links: [HomeComponent.Value.Link?] = Array(repeating: nil, count: items.count)
-        try await withThrowingTaskGroup(of: (Int, HomeComponent.Value.Link).self) { [helper] taskGroup in
-            for (index, item) in items.enumerated() {
-                taskGroup.addTask { [lastWorkingMirror] in
-                    var lastWorkingMirrorCopy = lastWorkingMirror
-                    let link: HomeComponent.Value.Link
-                    if isBookBased, let book = item as? KomgaBook {
+        if isBookBased, let books = items as? [KomgaBook] {
+            // Deduplicate series fetches when multiple books share the same seriesId
+            let uniqueSeriesIds = Array(Set(books.map(\.seriesId)))
+            let seriesById = try await withThrowingTaskGroup(
+                of: (String, KomgaSeries).self,
+                returning: [String: KomgaSeries].self
+            ) { [helper, lastWorkingMirror] taskGroup in
+                for seriesId in uniqueSeriesIds {
+                    taskGroup.addTask {
+                        var mirrorCopy = lastWorkingMirror
                         let series: KomgaSeries = try await helper.request(
-                            path: "api/v1/series/\(book.seriesId)",
-                            lastWorkingMirror: &lastWorkingMirrorCopy
+                            path: "api/v1/series/\(seriesId)",
+                            lastWorkingMirror: &mirrorCopy
                         )
-                        let manga = book.intoManga(sourceKey: sourceKey, baseUrl: baseUrl)
-                        let bookTitle = book.metadata.title.isEmpty ? book.name : book.metadata.title
-                        let subtitle = "\(book.metadata.number) - \(bookTitle)"
-                        link = HomeComponent.Value.Link(
-                            title: series.metadata.title.isEmpty ? series.name : series.metadata.title,
-                            imageUrl: manga.cover,
-                            subtitle: subtitle,
-                            value: .manga(manga)
-                        )
-                    } else if let series = item as? KomgaSeries {
-                        let manga = series.intoManga(sourceKey: sourceKey, baseUrl: baseUrl)
-                        let subtitle = series.booksCount == 1
-                            ? NSLocalizedString("1_BOOK")
-                            : String(format: NSLocalizedString("%@_BOOKS"), String(series.booksCount))
-                        link = HomeComponent.Value.Link(
-                            title: series.metadata.title.isEmpty ? series.name : series.metadata.title,
-                            imageUrl: manga.cover,
-                            subtitle: subtitle,
-                            value: .manga(manga)
-                        )
-                    } else {
-                        throw SourceError.message("Invalid item type")
+                        return (seriesId, series)
                     }
-                    return (index, link)
                 }
+                var map: [String: KomgaSeries] = Dictionary(minimumCapacity: uniqueSeriesIds.count)
+                for try await (seriesId, series) in taskGroup {
+                    map[seriesId] = series
+                }
+                return map
             }
-            for try await (index, link) in taskGroup {
-                links[index] = link
+
+            return books.compactMap { book in
+                guard let series = seriesById[book.seriesId] else { return nil }
+                let manga = book.intoManga(sourceKey: sourceKey, baseUrl: baseUrl)
+                let bookTitle = book.metadata.title.isEmpty ? book.name : book.metadata.title
+                let subtitle = "\(book.metadata.number) - \(bookTitle)"
+                return HomeComponent.Value.Link(
+                    title: series.metadata.title.isEmpty ? series.name : series.metadata.title,
+                    imageUrl: manga.cover,
+                    subtitle: subtitle,
+                    value: .manga(manga)
+                )
             }
+        } else if let seriesList = items as? [KomgaSeries] {
+            return seriesList.map { series in
+                let manga = series.intoManga(sourceKey: sourceKey, baseUrl: baseUrl)
+                let subtitle = series.booksCount == 1
+                    ? NSLocalizedString("1_BOOK")
+                    : String(format: NSLocalizedString("%@_BOOKS"), String(series.booksCount))
+                return HomeComponent.Value.Link(
+                    title: series.metadata.title.isEmpty ? series.name : series.metadata.title,
+                    imageUrl: manga.cover,
+                    subtitle: subtitle,
+                    value: .manga(manga)
+                )
+            }
+        } else {
+            throw SourceError.message("Invalid item type")
         }
-        return links.compactMap { $0 }
     }
 }
