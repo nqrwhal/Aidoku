@@ -361,7 +361,7 @@ extension ReaderWebtoonPageNode {
             processors.append(CropBordersProcessor())
         }
         if shouldDownsample {
-            processors.append(await DownsampleProcessor(width: width))
+            processors.append(DownsampleProcessor(width: width))
         } else if shouldUpscale {
             processors.append(UpscaleProcessor())
         }
@@ -474,7 +474,7 @@ extension ReaderWebtoonPageNode {
                 }
             }
             if shouldDownsample {
-                let processor = await DownsampleProcessor(width: downsampleWidth)
+                let processor = DownsampleProcessor(width: downsampleWidth)
                 if let processedImage = processor.process(image) {
                     image = processedImage
                 }

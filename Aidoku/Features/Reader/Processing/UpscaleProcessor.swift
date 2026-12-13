@@ -9,9 +9,13 @@ import Nuke
 import UIKit
 import Vision
 
-struct UpscaleProcessor: ImageProcessing {
+struct UpscaleProcessor: ImageProcessing, Hashable {
     var identifier: String {
         "com.github.Aidoku/Aidoku/upscale"
+    }
+
+    var hashableIdentifier: AnyHashable {
+        AnyHashable(self)
     }
 
     func process(_ image: PlatformImage) -> PlatformImage? {
@@ -25,6 +29,8 @@ struct UpscaleProcessor: ImageProcessing {
         // ensure image is smaller than max height
         let maxHeight = UserDefaults.standard.integer(forKey: "Reader.upscaleMaxHeight")
         guard cgImage.height < maxHeight else { return image }
+
+        let displayScale = DownsampleProcessor.displayScale
 
         return BlockingTask {
             let model: ImageProcessingModel
@@ -41,7 +47,7 @@ struct UpscaleProcessor: ImageProcessing {
                 LogManager.logger.error("Upscaling model failed to process image")
                 return image
             }
-            return await PlatformImage(cgImage: output, scale: UIScreen.main.scale, orientation: image.imageOrientation)
+            return PlatformImage(cgImage: output, scale: displayScale, orientation: image.imageOrientation)
         }.get()
     }
 

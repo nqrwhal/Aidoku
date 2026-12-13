@@ -24,36 +24,44 @@ struct PageInterceptorProcessor: ImageProcessing {
     }
 
     func process(_ container: ImageContainer, context: ImageProcessingContext) throws -> ImageContainer {
+        // Decode once so a nil interceptor return reuses the decoded image instead of decoding twice.
+        let decodedImage = container.data.flatMap { PlatformImage(data: $0) }
         // image processing should be async so we don't have to block, but Nuke doesn't support this...
         // this isn't run on the main thread anyways, so appears to be fine for now
         let output: AidokuRunner.PlatformImage? = try BlockingThrowingTask {
-            try await processAsync(container, context: context)
+            try await processAsync(container, context: context, predecodedImage: decodedImage)
         }.get()
 
         var container = container
         container.image = output?.image
-            ?? container.data.flatMap { PlatformImage(data: $0) }
+            ?? decodedImage
             ?? container.image
         return container
     }
 
-    func processAsync(_ container: ImageContainer, context: ImageProcessingContext) async throws -> AidokuRunner.PlatformImage? {
+    func processAsync(
+        _ container: ImageContainer,
+        context: ImageProcessingContext,
+        predecodedImage: PlatformImage? = nil
+    ) async throws -> AidokuRunner.PlatformImage? {
         guard let request = context.request.urlRequest else {
             return nil
         }
 
         let urlResponse = context.response.urlResponse as? HTTPURLResponse
         let code = urlResponse?.statusCode ?? 200
-        let headers = urlResponse?.allHeaderFields
-
-        func toStringMap<K, V>(_ dict: [K: V]) -> [String: String] {
-            dict
-                .compactMapKeys { $0 as? String }
-                .compactMapValues { $0 as? String }
+        var responseHeaders: [String: String] = [:]
+        if let allHeaders = urlResponse?.allHeaderFields {
+            responseHeaders.reserveCapacity(allHeaders.count)
+            for (key, value) in allHeaders {
+                if let k = key as? String, let v = value as? String {
+                    responseHeaders[k] = v
+                }
+            }
         }
 
         let imageDescriptor = if let data = container.data {
-            if let image = PlatformImage(data: data) {
+            if let image = predecodedImage ?? PlatformImage(data: data) {
                 try await source.store(value: image)
             } else {
                 try await source.store(value: data)
@@ -64,10 +72,10 @@ struct PageInterceptorProcessor: ImageProcessing {
 
         let response = Response(
             code: code,
-            headers: toStringMap(headers ?? [:]),
+            headers: responseHeaders,
             request: .init(
                 url: request.url,
-                headers: toStringMap(request.allHTTPHeaderFields ?? [:])
+                headers: request.allHTTPHeaderFields ?? [:]
             ),
             image: imageDescriptor
         )
