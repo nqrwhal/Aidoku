@@ -17,26 +17,26 @@ extension CoreDataManager {
     func clearHistoryExcludingLibrary(context: NSManagedObjectContext) {
         let request = HistoryObject.fetchRequest()
 
-        let pairPredicates = self.getLibraryManga(context: context).compactMap { mangaObj -> NSCompoundPredicate? in
+        var mangaIdsBySource: [String: [String]] = [:]
+        for mangaObj in self.getLibraryManga(context: context) {
             guard
                 let mangaId = mangaObj.manga?.id,
                 let sourceId = mangaObj.manga?.sourceId
             else {
-                return nil
+                continue
             }
-            return NSCompoundPredicate(andPredicateWithSubpredicates: [
-                NSPredicate(format: "mangaId == %@", mangaId),
-                NSPredicate(format: "sourceId == %@", sourceId)
-            ])
+            mangaIdsBySource[sourceId, default: []].append(mangaId)
         }
 
         let excludePredicate: NSPredicate
-        if pairPredicates.isEmpty {
+        if mangaIdsBySource.isEmpty {
             // if nothing in library, don't exclude anything
             excludePredicate = NSPredicate(value: true)
         } else {
-            // NOT ((mangaId == a AND sourceId == b) OR (mangaId == c AND sourceId == d) OR ...)
-            let orPredicate = NSCompoundPredicate(orPredicateWithSubpredicates: pairPredicates)
+            let sourcePredicates = mangaIdsBySource.map { sourceId, mangaIds in
+                NSPredicate(format: "sourceId == %@ AND mangaId IN %@", sourceId, mangaIds)
+            }
+            let orPredicate = NSCompoundPredicate(orPredicateWithSubpredicates: sourcePredicates)
             excludePredicate = NSCompoundPredicate(notPredicateWithSubpredicate: orPredicate)
         }
 
@@ -138,14 +138,31 @@ extension CoreDataManager {
     }
 
     func removeHistory(chapterIds: [ChapterIdentifier]) async {
+        guard !chapterIds.isEmpty else { return }
         await container.performBackgroundTask { context in
             do {
-                for chapterId in chapterIds {
-                    if let object = self.getHistory(
-                        chapterId: chapterId,
-                        context: context
-                    ) {
+                if chapterIds.count == 1, let chapterId = chapterIds.first {
+                    if let object = self.getHistory(chapterId: chapterId, context: context) {
                         context.delete(object)
+                    }
+                } else {
+                    var keysByManga: [MangaIdentifier: [String]] = [:]
+                    for chapterId in chapterIds {
+                        keysByManga[chapterId.mangaIdentifier, default: []].append(chapterId.chapterKey)
+                    }
+                    let chunkSize = 500
+                    for (mangaId, chapterKeys) in keysByManga {
+                        for start in stride(from: 0, to: chapterKeys.count, by: chunkSize) {
+                            let chunk = Array(chapterKeys[start..<min(start + chunkSize, chapterKeys.count)])
+                            let request = HistoryObject.fetchRequest()
+                            request.predicate = NSPredicate(
+                                format: "sourceId == %@ AND mangaId == %@ AND chapterId IN %@",
+                                mangaId.sourceKey, mangaId.mangaKey, chunk
+                            )
+                            for object in (try? context.fetch(request)) ?? [] {
+                                context.delete(object)
+                            }
+                        }
                     }
                 }
                 try context.save()
@@ -191,46 +208,67 @@ extension CoreDataManager {
     // format: [chapterId: (page (-1 if completed), read date)]
     func getReadingHistory(mangaId: MangaIdentifier) async -> [String: (page: Int, date: Int)] {
         await container.performBackgroundTask { context in
-            let objects = self.getHistoryForManga(mangaId: mangaId, context: context)
-
-            var needsSave = false
-            var historyDict: [String: (page: Int, date: Int)] = [:]
-
-            let inLibrary = self.hasLibraryManga(mangaId: mangaId, context: context)
-
-            for history in objects {
-                // remove duplicate read history objects for the same chapter
-                if historyDict[history.chapterId] != nil {
-                    needsSave = true
-                    context.delete(history)
-                    continue
-                }
-                // link history to chapter if link is missing
-                if inLibrary && history.chapter == nil {
-                    if let chapter = self.getChapter(
-                        chapterId: .init(
-                            sourceKey: mangaId.sourceKey,
-                            mangaKey: mangaId.mangaKey,
-                            chapterKey: history.chapterId
-                        ),
-                        context: context
-                    ) {
-                        history.chapter = chapter
-                        needsSave = true
-                    }
-                }
-                historyDict[history.chapterId] = (
-                    history.completed ? -1 : Int(history.progress),
-                    Int(history.dateRead?.timeIntervalSince1970 ?? -1)
-                )
-            }
-
-            if needsSave {
-                try? context.save()
-            }
-
-            return historyDict
+            self.getReadingHistory(mangaId: mangaId, context: context)
         }
+    }
+
+    func getReadingHistory(
+        mangaId: MangaIdentifier,
+        context: NSManagedObjectContext
+    ) -> [String: (page: Int, date: Int)] {
+        let objects = self.getHistoryForManga(mangaId: mangaId, context: context)
+
+        var needsSave = false
+        var historyDict: [String: (page: Int, date: Int)] = Dictionary(minimumCapacity: objects.count)
+        var unlinked: [HistoryObject] = []
+
+        let inLibrary = self.hasLibraryManga(mangaId: mangaId, context: context)
+
+        for history in objects {
+            // remove duplicate read history objects for the same chapter
+            if historyDict[history.chapterId] != nil {
+                needsSave = true
+                context.delete(history)
+                continue
+            }
+            if inLibrary && history.chapter == nil {
+                unlinked.append(history)
+            }
+            historyDict[history.chapterId] = (
+                history.completed ? -1 : Int(history.progress),
+                Int(history.dateRead?.timeIntervalSince1970 ?? -1)
+            )
+        }
+
+        // batch-link any unlinked history entries to their chapters in 1 query per 500 items
+        if !unlinked.isEmpty {
+            var chaptersById: [String: ChapterObject] = [:]
+            let unlinkedIds = unlinked.map(\.chapterId)
+            let chunkSize = 500
+            for start in stride(from: 0, to: unlinkedIds.count, by: chunkSize) {
+                let chunk = Array(unlinkedIds[start..<min(start + chunkSize, unlinkedIds.count)])
+                let request = ChapterObject.fetchRequest()
+                request.predicate = NSPredicate(
+                    format: "sourceId == %@ AND mangaId == %@ AND id IN %@",
+                    mangaId.sourceKey, mangaId.mangaKey, chunk
+                )
+                for chapter in (try? context.fetch(request)) ?? [] where chaptersById[chapter.id] == nil {
+                    chaptersById[chapter.id] = chapter
+                }
+            }
+            for history in unlinked {
+                if let chapter = chaptersById[history.chapterId] {
+                    history.chapter = chapter
+                    needsSave = true
+                }
+            }
+        }
+
+        if needsSave {
+            try? context.save()
+        }
+
+        return historyDict
     }
 
     @MainActor
@@ -281,16 +319,77 @@ extension CoreDataManager {
         date: Date = Date(),
         context: NSManagedObjectContext
     ) -> Bool {
-        var success = false
-        for chapterId in chapterIds {
+        guard !chapterIds.isEmpty else { return false }
+
+        if chapterIds.count == 1, let chapterId = chapterIds.first {
             let historyObject = self.getOrCreateHistory(
                 chapterId: chapterId,
                 context: context
             )
-            guard !historyObject.completed else { continue }
+            guard !historyObject.completed else { return false }
             historyObject.completed = true
             historyObject.dateRead = date
-            success = true
+            return true
+        }
+
+        var keysByManga: [MangaIdentifier: [String]] = [:]
+        var seen = Set<ChapterIdentifier>(minimumCapacity: chapterIds.count)
+        for chapterId in chapterIds where seen.insert(chapterId).inserted {
+            keysByManga[chapterId.mangaIdentifier, default: []].append(chapterId.chapterKey)
+        }
+
+        var success = false
+        let chunkSize = 500
+        for (mangaId, chapterKeys) in keysByManga {
+            var existingByChapterId: [String: HistoryObject] = Dictionary(minimumCapacity: chapterKeys.count)
+            for start in stride(from: 0, to: chapterKeys.count, by: chunkSize) {
+                let chunk = Array(chapterKeys[start..<min(start + chunkSize, chapterKeys.count)])
+                let request = HistoryObject.fetchRequest()
+                request.predicate = NSPredicate(
+                    format: "sourceId == %@ AND mangaId == %@ AND chapterId IN %@",
+                    mangaId.sourceKey, mangaId.mangaKey, chunk
+                )
+                for history in (try? context.fetch(request)) ?? [] where existingByChapterId[history.chapterId] == nil {
+                    existingByChapterId[history.chapterId] = history
+                }
+            }
+
+            var missingKeys: [String] = []
+            for key in chapterKeys {
+                if let history = existingByChapterId[key] {
+                    guard !history.completed else { continue }
+                    history.completed = true
+                    history.dateRead = date
+                    success = true
+                } else {
+                    missingKeys.append(key)
+                }
+            }
+
+            if !missingKeys.isEmpty {
+                var chaptersById: [String: ChapterObject] = [:]
+                for start in stride(from: 0, to: missingKeys.count, by: chunkSize) {
+                    let chunk = Array(missingKeys[start..<min(start + chunkSize, missingKeys.count)])
+                    let request = ChapterObject.fetchRequest()
+                    request.predicate = NSPredicate(
+                        format: "sourceId == %@ AND mangaId == %@ AND id IN %@",
+                        mangaId.sourceKey, mangaId.mangaKey, chunk
+                    )
+                    for chapter in (try? context.fetch(request)) ?? [] where chaptersById[chapter.id] == nil {
+                        chaptersById[chapter.id] = chapter
+                    }
+                }
+                for key in missingKeys {
+                    let historyObject = HistoryObject(context: context)
+                    historyObject.sourceId = mangaId.sourceKey
+                    historyObject.mangaId = mangaId.mangaKey
+                    historyObject.chapterId = key
+                    historyObject.chapter = chaptersById[key]
+                    historyObject.completed = true
+                    historyObject.dateRead = date
+                    success = true
+                }
+            }
         }
         return success
     }
