@@ -60,10 +60,12 @@ class ReaderWebtoonViewController: ZoomableCollectionViewController {
 
     // Stores the last calculated page number
     private var previousPage = 0
+    private var wasZoomed = false
 
     private var autoScrollDisplayLink: CADisplayLink?
     private var autoScrollLastTimestamp: CFTimeInterval?
     private var autoScrollPausedForUserInteraction = false
+    private lazy var autoScrollSpeed = max(UserDefaults.standard.integer(forKey: "Reader.autoScrollSpeed"), 1)
 
     private(set) var isAutoScrolling = false {
         didSet {
@@ -137,7 +139,11 @@ class ReaderWebtoonViewController: ZoomableCollectionViewController {
         updateDoubleTapZoomSetting()
 
         zoomView.onZoomScaleChanged = { [weak self] scale in
-            self?.setLiveTextButtonHidden(scale != 1)
+            guard let self else { return }
+            let isZoomed = scale != 1
+            guard isZoomed != self.wasZoomed else { return }
+            self.wasZoomed = isZoomed
+            self.setLiveTextButtonHidden(isZoomed)
         }
 
         // set initial portrait state before view presentation
@@ -163,6 +169,10 @@ class ReaderWebtoonViewController: ZoomableCollectionViewController {
         addObserver(forName: "Reader.pagesToPreload") { [weak self] notification in
             self?.pagesToPreload = notification.object as? Int
                 ?? UserDefaults.standard.integer(forKey: "Reader.pagesToPreload")
+        }
+        addObserver(forName: "Reader.autoScrollSpeed") { [weak self] notification in
+            let speed = notification.object as? Int ?? UserDefaults.standard.integer(forKey: "Reader.autoScrollSpeed")
+            self?.autoScrollSpeed = max(speed, 1)
         }
         addObserver(forName: .readerShowingBars) { [weak self] _ in
             self?.setLiveTextButtonHidden(false)
@@ -200,10 +210,14 @@ class ReaderWebtoonViewController: ZoomableCollectionViewController {
     func getCurrentPage() -> Int {
         guard
             let chapter = chapter,
-            let chapterIndex = chapters.firstIndex(of: chapter),
-            let currentPages = pages[safe: chapterIndex]
+            let chapterIndex = chapters.firstIndex(of: chapter)
         else { return 0 }
-        let pageRow = getCurrentPagePath()?.row ?? 0
+        return pageNumber(for: getCurrentPagePath(), chapterIndex: chapterIndex)
+    }
+
+    private func pageNumber(for pagePath: IndexPath?, chapterIndex: Int) -> Int {
+        guard let currentPages = pages[safe: chapterIndex] else { return 0 }
+        let pageRow = pagePath?.row ?? 0
         let hasStartInfo = currentPages.first?.type != .imagePage
         return min(
             max(pageRow + (hasStartInfo ? 0 : 1), 0),
@@ -299,6 +313,7 @@ extension ReaderWebtoonViewController {
         guard isAutoScrolling else { return }
         autoScrollPausedForUserInteraction = false
         autoScrollLastTimestamp = nil
+        restorePreloadRange()
         updateContentScrollingState()
     }
 
@@ -320,10 +335,7 @@ extension ReaderWebtoonViewController {
             return
         }
 
-        restorePreloadRange()
-
-        let speed = max(UserDefaults.standard.integer(forKey: "Reader.autoScrollSpeed"), 1)
-        let distance = CGFloat(speed * 100) * CGFloat(displayLink.timestamp - previousTimestamp)
+        let distance = CGFloat(autoScrollSpeed * 100) * CGFloat(displayLink.timestamp - previousTimestamp)
         let minimumY = -scrollView.adjustedContentInset.top
         let maximumY = max(
             minimumY,
@@ -377,22 +389,25 @@ extension ReaderWebtoonViewController {
 
         let pagePath = getCurrentPagePath()
         let pageSection = pagePath?.section ?? 0
+        var activeChapterIndex = chapterIndex
 
         if infinite {
             // check if we need to switch chapters
             if chapterIndex > 0 && pageSection < chapterIndex {
                 movePreviousChapter()
                 needsInfoRefresh = true
+                activeChapterIndex = chapterIndex - 1
             } else if chapterIndex < chapters.count - 1 {
                 if pageSection > chapterIndex {
                     moveNextChapter()
                     needsInfoRefresh = true
+                    activeChapterIndex = chapterIndex + 1
                 }
             }
         }
 
         // update page number
-        let page = getCurrentPage()
+        let page = pageNumber(for: pagePath, chapterIndex: activeChapterIndex)
         if previousPage != page {
             previousPage = page
             delegate?.setCurrentPage(page, position: nil)

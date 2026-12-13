@@ -31,7 +31,9 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
     }
 
     private var currentAttributes: [IndexPath: UICollectionViewLayoutAttributes] = [:]
+    private var orderedAttributes: [UICollectionViewLayoutAttributes] = []
     private var itemIdentifiers: [IndexPath: AnyHashable] = [:]
+    private var indexPathByIdentifier: [AnyHashable: IndexPath] = [:]
 
     private struct ViewportAnchor {
         let indexPath: IndexPath
@@ -87,33 +89,82 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private func firstAttributeIndex(withMaxYGreaterThan y: CGFloat) -> Int {
+        var low = 0
+        var high = orderedAttributes.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if orderedAttributes[mid].frame.maxY > y {
+                high = mid
+            } else {
+                low = mid + 1
+            }
+        }
+        return low
+    }
+
+    private func firstAttributeIndex(withMaxYAtLeast y: CGFloat) -> Int {
+        var low = 0
+        var high = orderedAttributes.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if orderedAttributes[mid].frame.maxY >= y {
+                high = mid
+            } else {
+                low = mid + 1
+            }
+        }
+        return low
+    }
+
     override func prepare() {
         guard let collectionView else { return }
 
-        // Anchor the top visible cell using the previous layout
-        let anchor = isChangingCellsAbove ? currentAttributes.values
-            .filter { $0.frame.maxY > collectionView.contentOffset.y }
-            .min { $0.frame.minY < $1.frame.minY } : nil
+        // Anchor the top visible cell using the previous layout (O(log N) via sorted orderedAttributes)
+        let anchor: UICollectionViewLayoutAttributes?
+        if isChangingCellsAbove {
+            let idx = firstAttributeIndex(withMaxYGreaterThan: collectionView.contentOffset.y)
+            anchor = idx < orderedAttributes.count ? orderedAttributes[idx] : nil
+        } else {
+            anchor = nil
+        }
         let anchorIdentifier = anchor.flatMap { itemIdentifiers[$0.indexPath] }
         let oldAnchorY = anchor?.frame.minY
         isChangingCellsAbove = false
 
+        let sectionCount = collectionView.numberOfSections
+        var totalItems = 0
+        for section in 0..<sectionCount {
+            totalItems += collectionView.numberOfItems(inSection: section)
+        }
+
         // calculate collection view size
-        currentAttributes = [:]
-        itemIdentifiers = [:]
+        currentAttributes.removeAll(keepingCapacity: true)
+        currentAttributes.reserveCapacity(totalItems)
+        orderedAttributes.removeAll(keepingCapacity: true)
+        orderedAttributes.reserveCapacity(totalItems)
+        itemIdentifiers.removeAll(keepingCapacity: true)
+        itemIdentifiers.reserveCapacity(totalItems)
+        indexPathByIdentifier.removeAll(keepingCapacity: true)
+        indexPathByIdentifier.reserveCapacity(totalItems)
 
         var origin: CGFloat = 0
         let width = collectionView.bounds.size.width
 
-        for section in 0..<collectionView.numberOfSections {
-            for itemIndex in 0..<collectionView.numberOfItems(inSection: section) {
+        for section in 0..<sectionCount {
+            let itemCount = collectionView.numberOfItems(inSection: section)
+            for itemIndex in 0..<itemCount {
                 let indexPath = IndexPath(item: itemIndex, section: section)
                 let attributes = UICollectionViewLayoutAttributes(forCellWith: indexPath)
 
                 let size = CGSize(width: width, height: getHeight(for: indexPath))
                 attributes.frame = CGRect(origin: CGPoint(x: 0, y: origin), size: size)
                 currentAttributes[indexPath] = attributes
-                itemIdentifiers[indexPath] = itemIdentifier(for: indexPath)
+                orderedAttributes.append(attributes)
+                if let identifier = itemIdentifier(for: indexPath) {
+                    itemIdentifiers[indexPath] = identifier
+                    indexPathByIdentifier[identifier] = indexPath
+                }
 
                 origin += attributes.frame.size.height + minimumLineSpacing
             }
@@ -124,35 +175,33 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
         let transform = CGAffineTransform(scaleX: scale, y: scale)
         contentSize = size.applying(transform)
 
-        if scale != 1 {
+        if scale != 1, size.width > 0, origin > 0 {
             // adjust cells for zoom
-            for section in 0..<collectionView.numberOfSections {
-                for itemIndex in 0..<collectionView.numberOfItems(inSection: section) {
-                    let indexPath = IndexPath(item: itemIndex, section: section)
-                    if let origFrame = currentAttributes[indexPath]?.frame {
-                        let frame = CGRect(
-                            origin: CGPoint(
-                                x: origFrame.origin.x / size.width * contentSize.width,
-                                y: origFrame.origin.y / origin * contentSize.height
-                            ),
-                            size: origFrame.size.applying(transform)
-                        )
-                        // setting frame without transform doesn't scale content,
-                        // and setting frame with transform messes up the scale
-                        currentAttributes[indexPath]?.transform = transform
-                        currentAttributes[indexPath]?.center = CGPoint(
-                            x: frame.origin.x + frame.width / 2,
-                            y: frame.origin.y + frame.height / 2
-                        )
-                    }
-                }
+            let xRatio = contentSize.width / size.width
+            let yRatio = contentSize.height / origin
+            for attributes in orderedAttributes {
+                let origFrame = attributes.frame
+                let frame = CGRect(
+                    origin: CGPoint(
+                        x: origFrame.origin.x * xRatio,
+                        y: origFrame.origin.y * yRatio
+                    ),
+                    size: origFrame.size.applying(transform)
+                )
+                // setting frame without transform doesn't scale content,
+                // and setting frame with transform messes up the scale
+                attributes.transform = transform
+                attributes.center = CGPoint(
+                    x: frame.origin.x + frame.width / 2,
+                    y: frame.origin.y + frame.height / 2
+                )
             }
         }
 
         // Only movement of the anchor counts, not resizing of cells
         if
             let anchorIdentifier, let oldAnchorY,
-            let newIndexPath = itemIdentifiers.first(where: { $0.value == anchorIdentifier })?.key,
+            let newIndexPath = indexPathByIdentifier[anchorIdentifier],
             let newAnchorY = currentAttributes[newIndexPath]?.frame.minY
         {
             UIView.performWithoutAnimation {
@@ -201,9 +250,19 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
     }
 
     override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
+        guard !orderedAttributes.isEmpty else { return [] }
+        let startIndex = firstAttributeIndex(withMaxYAtLeast: rect.minY)
         var attributes: [UICollectionViewLayoutAttributes] = []
-        for item in currentAttributes where rect.intersects(item.value.frame) {
-            attributes.append(item.value)
+        var idx = startIndex
+        while idx < orderedAttributes.count {
+            let attr = orderedAttributes[idx]
+            if attr.frame.minY > rect.maxY {
+                break
+            }
+            if rect.intersects(attr.frame) {
+                attributes.append(attr)
+            }
+            idx += 1
         }
         return attributes
     }
@@ -217,7 +276,7 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
         guard let collectionView, let anchor = preservedViewportAnchor else { return nil }
 
         let indexPath = if let identifier = anchor.identifier {
-            itemIdentifiers.first(where: { $0.value == identifier })?.key
+            indexPathByIdentifier[identifier]
         } else {
             anchor.indexPath
         }

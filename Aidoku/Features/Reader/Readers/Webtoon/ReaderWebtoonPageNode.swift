@@ -37,7 +37,10 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
 
     private var shouldShowLiveTextButton = false
     private var liveTextAnalysisTask: Task<Void, Never>?
+    @available(iOS 16.0, *)
+    private static let sharedImageAnalyzer = ImageAnalyzer()
 
+    private var hasDisplayedCurrentContent = false
     private var hasScheduledDictionaryTextAnalysis = false
     private var needsDictionaryOverlayRender = false
     private var dictionaryAnalysisTask: Task<Void, Never>?
@@ -164,6 +167,7 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
         cancelDictionaryTextAnalysis()
         clearDisplayedImage()
         clearDictionaryOverlays()
+        hasDisplayedCurrentContent = false
         hasScheduledDictionaryTextAnalysis = false
         needsDictionaryOverlayRender = false
 
@@ -522,16 +526,25 @@ extension ReaderWebtoonPageNode {
             return
         }
 
+        if hasDisplayedCurrentContent {
+            if image != nil, isVisible, !hasScheduledDictionaryTextAnalysis {
+                hasScheduledDictionaryTextAnalysis = true
+                Task { @MainActor in
+                    self.scheduleDictionaryTextAnalysis()
+                }
+            }
+            return
+        }
+        hasDisplayedCurrentContent = true
+
         if let image {
             progressNode.isHidden = true
             imageNode.image = image
 
             Task { @MainActor in
                 imageNode.isUserInteractionEnabled = true
-                imageNode.view.interactions
-                    .filter { $0 is UIContextMenuInteraction }
-                    .forEach { imageNode.view.removeInteraction($0) }
-                if let delegate {
+                let existingContextMenu = imageNode.view.interactions.first { $0 is UIContextMenuInteraction }
+                if existingContextMenu == nil, let delegate {
                     imageNode.addInteraction(UIContextMenuInteraction(delegate: delegate))
                 }
 
@@ -562,6 +575,7 @@ extension ReaderWebtoonPageNode {
     }
 
     private func clearDisplayedImage() {
+        hasDisplayedCurrentContent = false
         imageNode.reset()
         image = nil
     }
@@ -594,8 +608,7 @@ extension ReaderWebtoonPageNode {
         }
 
         liveTextAnalysisTask = Task { @MainActor [weak self] in
-            let analyzer = ImageAnalyzer()
-            let analysis = try? await analyzer.analyze(image, configuration: .init([.text, .machineReadableCode]))
+            let analysis = try? await Self.sharedImageAnalyzer.analyze(image, configuration: .init([.text, .machineReadableCode]))
 
             guard
                 !Task.isCancelled,
@@ -669,6 +682,8 @@ extension ReaderWebtoonPageNode {
 
         cancelPageLoad()
         clearDisplayedImage()
+        hasDisplayedCurrentContent = false
+        hasScheduledDictionaryTextAnalysis = false
         text = nil
 
         imageNode.alpha = 0
@@ -730,6 +745,8 @@ extension ReaderWebtoonPageNode {
 
         // Clear the current image and text to show loading state
         clearDisplayedImage()
+        hasDisplayedCurrentContent = false
+        hasScheduledDictionaryTextAnalysis = false
         text = nil
 
         // Reload the image using the original page data
