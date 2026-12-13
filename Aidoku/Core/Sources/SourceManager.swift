@@ -19,6 +19,8 @@ actor SourceManager {
     @MainActor var store: SourceStore { SourceStore.shared }
 
     private var sourcesByKey: [String: AidokuRunner.Source] = [:]
+    private var baseSourceInfosByKey: [String: SourceInfo] = [:]
+    private var hasLoadedBaseSourceInfos = false
     private var disabledSourceKeys: Set<String> = []
     private var sourceLanguageCodes: Set<String> = []
 
@@ -72,7 +74,10 @@ extension SourceManager {
     }
 
     func reloadSources() async {
-        sourcesByKey = await getInstalledSources()
+        let (loadedSources, loadedInfos) = await getInstalledSources()
+        sourcesByKey = loadedSources
+        baseSourceInfosByKey = loadedInfos
+        hasLoadedBaseSourceInfos = true
         loadSourceLanguages()
 
         await publishSourceState()
@@ -81,12 +86,21 @@ extension SourceManager {
         await loadLegacySourceFilters()
     }
 
-    private func getInstalledSources() async -> [String: AidokuRunner.Source] {
+    private func getInstalledSources() async -> ([String: AidokuRunner.Source], [String: SourceInfo]) {
         let objects: [SourceObjectData] = await CoreDataManager.shared.container.performBackgroundTask { context in
             CoreDataManager.shared.getSources(context: context).map { $0.toData() }
         }
+
+        let decoder = JSONDecoder()
+        var baseInfos: [String: SourceInfo] = Dictionary(minimumCapacity: objects.count)
+        for dbSource in objects {
+            if baseInfos[dbSource.id] == nil, let info = dbSource.toInfo(decoder: decoder) {
+                baseInfos[info.sourceId] = info
+            }
+        }
+
         let enabledObjects = objects.filter { !disabledSourceKeys.contains($0.id) }
-        guard !enabledObjects.isEmpty else { return [:] }
+        guard !enabledObjects.isEmpty else { return ([:], baseInfos) }
 
         let loaded = await withTaskGroup(
             of: (Int, SourceObjectData, AidokuRunner.Source?).self,
@@ -119,7 +133,7 @@ extension SourceManager {
                 LogManager.logger.error("Failed to load source \(dbSource.id)")
             }
         }
-        return sourcesByKey
+        return (sourcesByKey, baseInfos)
     }
 
     private func loadLegacySourceFilters() async {
@@ -315,12 +329,28 @@ extension SourceManager {
             }
         }
 
-        let objects: [SourceObjectData] = await CoreDataManager.shared.container.performBackgroundTask { context in
-            CoreDataManager.shared.getSources(context: context).map { $0.toData() }
+        let baseInfos: [SourceInfo]
+        if hasLoadedBaseSourceInfos {
+            baseInfos = Array(baseSourceInfosByKey.values)
+        } else {
+            let objects: [SourceObjectData] = await CoreDataManager.shared.container.performBackgroundTask { context in
+                CoreDataManager.shared.getSources(context: context).map { $0.toData() }
+            }
+            let decoder = JSONDecoder()
+            var loadedInfos: [String: SourceInfo] = Dictionary(minimumCapacity: objects.count)
+            for dbSource in objects {
+                if loadedInfos[dbSource.id] == nil, let info = dbSource.toInfo(decoder: decoder) {
+                    loadedInfos[info.sourceId] = info
+                }
+            }
+            baseSourceInfosByKey = loadedInfos
+            hasLoadedBaseSourceInfos = true
+            baseInfos = Array(loadedInfos.values)
         }
-        var infos: [SourceInfo] = objects
-            .compactMap { source in
-                guard var info = source.toInfo() else { return nil }
+
+        var infos: [SourceInfo] = baseInfos
+            .compactMap { baseInfo in
+                var info = baseInfo
                 let disabled = disabledSourceKeys.contains(info.sourceId)
                 if !includeDisabled && disabled {
                     return nil
@@ -408,10 +438,18 @@ extension SourceManager {
 
 // MARK: - Source Management
 extension SourceManager {
-    func missingExternalSourceKeys(in keys: Set<String>) async -> Set<String> {
-        let installedKeys: Set<String> = await CoreDataManager.shared.container.performBackgroundTask { context in
+    func getInstalledSourceKeys() async -> Set<String> {
+        await waitForSourcesLoad()
+        if hasLoadedBaseSourceInfos {
+            return Set(baseSourceInfosByKey.keys)
+        }
+        return await CoreDataManager.shared.container.performBackgroundTask { context in
             Set(CoreDataManager.shared.getSources(context: context).compactMap(\.id))
         }
+    }
+
+    func missingExternalSourceKeys(in keys: Set<String>) async -> Set<String> {
+        let installedKeys = await getInstalledSourceKeys()
         return keys.subtracting(installedKeys)
     }
 
@@ -568,10 +606,11 @@ extension SourceManager {
         // remove old source version (on update) and add new version to coredata
         let installedSource = sourcesByKey.removeValue(forKey: sourceKey)
 
-        await CoreDataManager.shared.container.performBackgroundTask { [result] context in
+        let importedInfo: SourceInfo? = await CoreDataManager.shared.container.performBackgroundTask { [result] context in
             CoreDataManager.shared.removeSource(key: sourceKey, context: context)
-            CoreDataManager.shared.createSource(source: result, context: context)
+            let object = CoreDataManager.shared.createSource(source: result, context: context)
             try? context.save()
+            return object.toData().toInfo()
         }
 
         // if there was a breaking change, prompt for migration
@@ -592,6 +631,7 @@ extension SourceManager {
         }
 
         sourcesByKey[result.key] = result
+        baseSourceInfosByKey[result.key] = importedInfo ?? result.toInfo()
         sourceLanguageCodes.formUnion(result.languages)
 
         await publishSourceState()
@@ -679,6 +719,7 @@ extension SourceManager {
         }
 
         sourcesByKey[source.key] = source
+        baseSourceInfosByKey[source.key] = config.toInfo()
 
         await publishSourceState()
         notifySourcesLoaded(keys: [source.key])
@@ -692,6 +733,9 @@ extension SourceManager {
             source?.customSource = config.encode() as NSObject
             try? context.save()
             return source?.toData()
+        }
+        if newDbSource != nil {
+            baseSourceInfosByKey[key] = config.toInfo()
         }
         if updateSourceList, let newSource = await newDbSource?.toNewSource() {
             sourcesByKey[newSource.key] = newSource
@@ -731,6 +775,7 @@ extension SourceManager {
         AppSettings.browse.disabledSources.reset()
 
         sourcesByKey = [:]
+        baseSourceInfosByKey = [:]
 
         await publishSourceState()
         notifySourcesUnloaded(keys: sourceKeys)
@@ -753,6 +798,7 @@ extension SourceManager {
         }
 
         sourcesByKey.removeValue(forKey: sourceKey)
+        baseSourceInfosByKey.removeValue(forKey: sourceKey)
         removeSettings(from: sourceKey)
         unpin(sourceKey: sourceKey, skipUpdateNotification: true)
         await enable(sourceKey: sourceKey, skipUpdateNotification: true)

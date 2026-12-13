@@ -67,9 +67,9 @@ extension SourceObjectData {
         return nil
     }
 
-    func toInfo() -> SourceInfo? {
+    func toInfo(decoder: JSONDecoder = JSONDecoder()) -> SourceInfo? {
         if let data = customSource, let config = try? CustomSourceConfig(from: data) {
-            return config.toSource().toInfo()
+            return config.toInfo()
         }
         guard let path else { return nil }
 
@@ -79,7 +79,7 @@ extension SourceObjectData {
         if apiVersion == "0.6" {
             if
                 let data = try? Data(contentsOf: url.appendingPathComponent("source.json")),
-                let manifest = try? JSONDecoder().decode(Source.SourceManifest.self, from: data)
+                let manifest = try? decoder.decode(Source.SourceManifest.self, from: data)
             {
                 return .init(
                     sourceId: id,
@@ -97,7 +97,7 @@ extension SourceObjectData {
         } else {
             if
                 let data = try? Data(contentsOf: url.appendingPathComponent("source.json")),
-                let sourceInfo = try? JSONDecoder().decode(AidokuRunner.SourceInfo.self, from: data)
+                let sourceInfo = try? decoder.decode(AidokuRunner.SourceInfo.self, from: data)
             {
                 return .init(
                     sourceId: id,

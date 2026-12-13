@@ -37,6 +37,38 @@ extension CustomSourceConfig {
                 .suwayomi(key: config.key, name: config.name, server: config.server)
         }
     }
+
+    func toInfo() -> SourceInfo {
+        switch self {
+            case .demo:
+                return AidokuRunner.Source.demo().toInfo()
+            case .local:
+                return SourceInfo(
+                    sourceId: LocalSourceRunner.sourceKey,
+                    iconUrl: nil,
+                    name: NSLocalizedString("LOCAL_FILES"),
+                    urls: [],
+                    languages: ["multi"],
+                    version: 1,
+                    contentRating: .safe,
+                    external: false
+                )
+            case let .komga(config), let .kavita(config), let .suwayomi(config):
+                let urls = UserDefaults.standard.string(forKey: "\(config.key).server")
+                    .flatMap { URL(string: $0) }
+                    .flatMap { [$0.absoluteString] } ?? []
+                return SourceInfo(
+                    sourceId: config.key,
+                    iconUrl: nil,
+                    name: config.name,
+                    urls: urls,
+                    languages: ["multi"],
+                    version: 1,
+                    contentRating: .safe,
+                    external: false
+                )
+        }
+    }
 }
 
 // MARK: Coding
