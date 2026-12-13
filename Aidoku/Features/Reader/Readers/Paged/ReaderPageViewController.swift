@@ -56,6 +56,8 @@ class ReaderPageViewController: BaseObservingViewController {
     private var didLoadPageSuccessfully = false
     private var sourceId: String?
     private var imageAspectRatio: CGFloat? // Aspect ratio of the image, > 1 means wide image
+    private var pageLoadTask: Task<Void, Never>?
+    private var pageLoadGeneration = 0
     private var pageBackground: PageBackground?
     private var pageBackgroundTask: Task<Void, Never>?
     private var needsPageBackgroundReload = false
@@ -205,9 +207,13 @@ class ReaderPageViewController: BaseObservingViewController {
         updateDoubleTapZoomSetting()
         reloadButton.isHidden = true
         zoomView?.zoomEnabled = false
-        Task {
+        pageLoadTask?.cancel()
+        pageLoadGeneration += 1
+        let generation = pageLoadGeneration
+        pageLoadTask = Task { [weak self] in
             let result = await pageView.setPage(page, sourceId: sourceId, skipProcessing: skipProcessing)
-            guard self.page == page else { return }
+            guard let self, self.pageLoadGeneration == generation, !Task.isCancelled, self.page == page else { return }
+            self.pageLoadTask = nil
 
             didLoadPageSuccessfully = result
             zoomView?.zoomEnabled = result && !isInDoublePageController
@@ -270,12 +276,18 @@ class ReaderPageViewController: BaseObservingViewController {
         }
         let isLandscape = orientation?.isLandscape ?? false
         let expectedPage = page
+        let expectedGeneration = pageLoadGeneration
 
         pageBackgroundTask = Task.detached(priority: .userInitiated) { [weak self] in
             let spec = PageBackground.chooseSpec(for: image, isLandscape: isLandscape)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, self.page == expectedPage, !self.isInDoublePageController else { return }
+                guard
+                    let self,
+                    self.pageLoadGeneration == expectedGeneration,
+                    self.page == expectedPage,
+                    !self.isInDoublePageController
+                else { return }
                 let background = spec.makeBackground()
                 self.pageBackground = background
                 self.applyPageBackground(background)
@@ -296,20 +308,28 @@ class ReaderPageViewController: BaseObservingViewController {
 
     @objc func reload() {
         guard let page else { return }
+        pageLoadGeneration += 1
+        pageLoadTask?.cancel()
+        pageLoadTask = nil
         pageSet = false
         reloadButton.isHidden = true
+        pageView?.cancelTasksAndClearImage()
         pageView?.progressView.setProgress(value: 0, withAnimation: false)
         pageView?.progressView.isHidden = false
         setPage(page, sourceId: sourceId)
     }
 
     func clearPage() {
+        pageLoadGeneration += 1
+        pageLoadTask?.cancel()
+        pageLoadTask = nil
         pageBackgroundTask?.cancel()
         pageBackgroundTask = nil
         pageBackground = nil
         needsPageBackgroundReload = false
         page = nil
         pageSet = false
+        didLoadPageSuccessfully = false
         pageView?.cancelTasksAndClearImage()
         zoomView?.zoomEnabled = false
         imageAspectRatio = nil
@@ -319,6 +339,9 @@ class ReaderPageViewController: BaseObservingViewController {
     /// while preserving `imageAspectRatio` so double-page wide-image pairing stays accurate.
     func evictImagePreservingMetadata() {
         guard pageSet else { return }
+        pageLoadGeneration += 1
+        pageLoadTask?.cancel()
+        pageLoadTask = nil
         pageBackgroundTask?.cancel()
         pageBackgroundTask = nil
         pageBackground = nil
