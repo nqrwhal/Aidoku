@@ -126,6 +126,28 @@ struct HeatmapView: View, Equatable {
                         }
                     }
                     .frame(width: max(0, gridWidth), height: gridHeight)
+                    .accessibilityChildren {
+                        HStack(alignment: .top, spacing: cellSpacing) {
+                            ForEach(0..<weekCount, id: \.self) { weekIndex in
+                                VStack(spacing: cellSpacing) {
+                                    ForEach(0..<7, id: \.self) { dayIndex in
+                                        let offset = weekIndex * 7 + dayIndex
+                                        if
+                                            data.values.indices.contains(offset),
+                                            let date = calendar.date(byAdding: .day, value: offset, to: data.startDate)
+                                        {
+                                            let value = data.values[offset]
+                                            Color.clear
+                                                .frame(width: cellSize, height: cellSize)
+                                                .accessibilityElement(children: .ignore)
+                                                .accessibilityLabel(Text("\(date): \(value)"))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .frame(width: max(0, gridWidth), height: gridHeight, alignment: .topLeading)
+                    }
                     .padding(.top, topPadding)
                     .padding(.leading, leadingPadding)
 
