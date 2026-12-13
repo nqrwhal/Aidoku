@@ -10,14 +10,21 @@ import Foundation
 extension Sequence where Self: Sendable, Element: Sendable {
     func concurrentMap<T: Sendable>(
         _ transform: @Sendable @escaping (Element) async throws -> T
-    ) async rethrows -> [T] {
-        let tasks = map { element in
-            Task {
-                try await transform(element)
+    ) async throws -> [T] {
+        try await withThrowingTaskGroup(of: (Int, T).self) { group in
+            var count = 0
+            for (index, element) in enumerated() {
+                count += 1
+                group.addTask {
+                    (index, try await transform(element))
+                }
             }
-        }
-        return try await tasks.asyncMap { task in
-            try await task.value
+
+            var results = [T?](repeating: nil, count: count)
+            for try await (index, value) in group {
+                results[index] = value
+            }
+            return results.compactMap { $0 }
         }
     }
 
@@ -32,6 +39,7 @@ extension Sequence where Self: Sendable, Element: Sendable {
             }
 
             var results: [Element] = []
+            results.reserveCapacity(underestimatedCount)
             for await result in group {
                 if let value = result {
                     results.append(value)
@@ -47,6 +55,7 @@ extension Sequence where Element: Sendable {
         _ transform: @Sendable (Element) async throws -> T
     ) async rethrows -> [T] {
         var values = [T]()
+        values.reserveCapacity(underestimatedCount)
 
         for element in self {
             try await values.append(transform(element))
@@ -59,6 +68,7 @@ extension Sequence where Element: Sendable {
         _ transform: @Sendable (Element) async throws -> T?
     ) async rethrows -> [T] {
         var values = [T]()
+        values.reserveCapacity(underestimatedCount)
 
         for element in self {
             let result = try await transform(element)

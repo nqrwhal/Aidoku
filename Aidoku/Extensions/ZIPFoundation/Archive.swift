@@ -16,14 +16,17 @@ extension Archive {
     /// both the normalised and the percent-decoded path.
     func entry(at path: String) -> Entry? {
         if let entry = self[path] { return entry }
-        let target = path.lowercased()
         return first { entry in
-            var entryPath = entry.path
-            if entryPath.hasPrefix("./") {
-                entryPath = String(entryPath.dropFirst(2))
+            let rawPath = entry.path
+            let stripped: Substring = rawPath.hasPrefix("./") ? rawPath.dropFirst(2) : rawPath[...]
+            if stripped.caseInsensitiveCompare(path) == .orderedSame {
+                return true
             }
-            return entryPath.lowercased() == target
-                || (entryPath.removingPercentEncoding ?? entryPath).lowercased() == target
+            if stripped.utf8.contains(UInt8(ascii: "%")),
+               let decoded = stripped.removingPercentEncoding {
+                return decoded.caseInsensitiveCompare(path) == .orderedSame
+            }
+            return false
         }
     }
 }

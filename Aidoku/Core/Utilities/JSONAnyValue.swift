@@ -63,9 +63,11 @@ extension JSONAnyValue: Codable {
         stringArrayValue = nil
         objectValue = nil
 
-        if let data = try? container.decode(EncodedData.self) {
-            type = .data
-            dataValue = data.aidokuData
+        if container.decodeNil() {
+            type = .null
+        } else if let string = try? container.decode(String.self) {
+            type = .string
+            stringValue = string
         } else if let bool = try? container.decode(Bool.self) {
             type = .bool
             boolValue = bool
@@ -73,23 +75,19 @@ extension JSONAnyValue: Codable {
             type = .int
             intValue = int
             doubleValue = Double(int)
-        } else if let float = try? container.decode(Float.self) {
-            type = .double
-            intValue = Int(float)
-            doubleValue = Double(float)
         } else if let double = try? container.decode(Double.self) {
             type = .double
             intValue = Int(double)
             doubleValue = double
-        } else if let string = try? container.decode(String.self) {
-            type = .string
-            stringValue = string
         } else if let ints = try? container.decode([Int].self) {
             type = .intArray
             intArrayValue = ints
         } else if let strings = try? container.decode([String].self) {
             type = .array
             stringArrayValue = strings
+        } else if let data = try? container.decode(EncodedData.self) {
+            type = .data
+            dataValue = data.aidokuData
         } else if let object = try? container.decode([String: JSONAnyValue].self) {
             type = .object
             objectValue = object
