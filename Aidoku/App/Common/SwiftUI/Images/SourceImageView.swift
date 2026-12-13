@@ -21,7 +21,29 @@ struct SourceImageView: View {
     var placeholder = "MangaPlaceholder"
     var animation: Animation? = .default
 
-    @State private var asyncImageRequest: ImageRequest?
+    private struct RequestKey: Equatable {
+        let imageUrl: String
+        let sourceKey: String?
+        let processesCovers: Bool
+        let downsampleWidth: CGFloat?
+    }
+
+    private struct RequestTaskID: Equatable {
+        let key: RequestKey
+        let needsResolution: Bool
+    }
+
+    @State private var resolvedRequest: ImageRequest?
+    @State private var resolvedKey: RequestKey?
+
+    private var requestKey: RequestKey {
+        RequestKey(
+            imageUrl: imageUrl,
+            sourceKey: source?.key,
+            processesCovers: source?.features.processesCovers ?? false,
+            downsampleWidth: downsampleWidth
+        )
+    }
 
     private func makeProcessors() -> [ImageProcessing] {
         var processors: [ImageProcessing] = []
@@ -55,8 +77,11 @@ struct SourceImageView: View {
     }
 
     var body: some View {
-        let syncRequest = resolveSyncRequest()
-        let activeRequest = syncRequest ?? asyncImageRequest
+        let key = requestKey
+        let retainedRequest = resolvedKey == key ? resolvedRequest : nil
+        let syncRequest = retainedRequest == nil ? resolveSyncRequest() : nil
+        let activeRequest = retainedRequest ?? syncRequest
+        let needsResolution = activeRequest == nil
 
         LazyImage(
             request: activeRequest,
@@ -83,33 +108,36 @@ struct SourceImageView: View {
                     .id(state.image != nil ? imageUrl : "placeholder") // ensures only opacity is animated
             }
         }
-        .task(id: imageUrl) {
-            if syncRequest != nil {
-                asyncImageRequest = nil
-                return
+        .task(id: RequestTaskID(key: key, needsResolution: needsResolution)) {
+            if resolvedKey != key {
+                resolvedRequest = nil
+                resolvedKey = nil
             }
-            asyncImageRequest = nil
-            await loadImageRequest(url: imageUrl)
+            guard needsResolution else { return }
+            await loadImageRequest(for: key)
         }
     }
 
-    func loadImageRequest(url: String) async {
-        let parsedUrl = URL(string: url)
+    private func loadImageRequest(for key: RequestKey) async {
+        let parsedUrl = URL(string: key.imageUrl)
         let processors = makeProcessors()
         if let fileUrl = parsedUrl?.toAidokuFileUrl() {
-            asyncImageRequest = ImageRequest(url: fileUrl, processors: processors)
+            resolvedRequest = ImageRequest(url: fileUrl, processors: processors)
+            resolvedKey = key
             return
         }
         guard let source, let parsedUrl, !parsedUrl.isFileURL else {
-            asyncImageRequest = ImageRequest(url: parsedUrl, processors: processors)
+            resolvedRequest = ImageRequest(url: parsedUrl, processors: processors)
+            resolvedKey = key
             return
         }
         let modified = await source.getModifiedImageRequest(url: parsedUrl, context: nil)
         guard !Task.isCancelled else { return }
-        asyncImageRequest = ImageRequest(
+        resolvedRequest = ImageRequest(
             urlRequest: modified,
             processors: processors,
             userInfo: [.processesKey: source.features.processesCovers]
         )
+        resolvedKey = key
     }
 }
