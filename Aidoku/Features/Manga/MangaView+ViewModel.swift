@@ -796,20 +796,19 @@ extension MangaView.ViewModel {
         } else if let download = notification.object as? Download {
             chapter = download.chapterIdentifier
         }
-        if let chapter {
-            downloadProgress.removeValue(forKey: chapter.chapterKey)
-            downloadStatus[chapter.chapterKey] = DownloadManager.shared.getDownloadStatus(for: chapter)
-            if let chapterIndex = otherDownloadedChapters.firstIndex(where: { $0.key == chapter.chapterKey }) {
-                withAnimation {
-                    _ = otherDownloadedChapters.remove(at: chapterIndex)
-                }
+        guard let chapter, chapter.mangaIdentifier == manga.identifier else { return }
+        downloadProgress.removeValue(forKey: chapter.chapterKey)
+        downloadStatus[chapter.chapterKey] = DownloadManager.shared.getDownloadStatus(for: chapter)
+        if let chapterIndex = otherDownloadedChapters.firstIndex(where: { $0.key == chapter.chapterKey }) {
+            withAnimation {
+                _ = otherDownloadedChapters.remove(at: chapterIndex)
             }
         }
     }
 
     private func removeDownloads(_ notification: Notification) {
         if let chapters = notification.object as? [ChapterIdentifier] {
-            for chapter in chapters {
+            for chapter in chapters where chapter.mangaIdentifier == manga.identifier {
                 downloadProgress.removeValue(forKey: chapter.chapterKey)
                 downloadStatus[chapter.chapterKey] = DownloadStatus.none
             }
