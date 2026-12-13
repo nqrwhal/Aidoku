@@ -10,11 +10,17 @@ import Foundation
 
 struct SuwayomiHelper: Sendable {
     private static let errorsKeyBytes = Data("\"errors\"".utf8)
-    private static let noRedirectSession = URLSession(
-        configuration: .ephemeral,
-        delegate: NoRedirectDelegate(),
-        delegateQueue: nil
-    )
+    private static let noRedirectSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        return URLSession(
+            configuration: config,
+            delegate: NoRedirectDelegate(),
+            delegateQueue: nil
+        )
+    }()
 
     let sourceKey: String
 
