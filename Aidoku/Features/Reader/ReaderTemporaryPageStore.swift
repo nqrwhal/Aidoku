@@ -20,11 +20,72 @@ actor ReaderTemporaryPageStore {
         let path: String
     }
 
+    private struct CachedArchive {
+        let url: URL
+        let archive: Archive
+        let exactEntries: [String: Entry]
+        let normalizedEntries: [String: Entry]
+
+        init(url: URL, archive: Archive) {
+            self.url = url
+            self.archive = archive
+            var exact: [String: Entry] = [:]
+            var normalized: [String: Entry] = [:]
+            for entry in archive {
+                let entryPath = entry.path
+                if exact[entryPath] == nil {
+                    exact[entryPath] = entry
+                }
+                let stripped = entryPath.hasPrefix("./") ? String(entryPath.dropFirst(2)) : entryPath
+                let lowerStripped = stripped.lowercased()
+                if normalized[lowerStripped] == nil {
+                    normalized[lowerStripped] = entry
+                }
+                if stripped.contains("%"), let decoded = stripped.removingPercentEncoding {
+                    let lowerDecoded = decoded.lowercased()
+                    if normalized[lowerDecoded] == nil {
+                        normalized[lowerDecoded] = entry
+                    }
+                }
+            }
+            self.exactEntries = exact
+            self.normalizedEntries = normalized
+        }
+
+        func entry(at path: String) -> Entry? {
+            if let entry = exactEntries[path] {
+                return entry
+            }
+            return normalizedEntries[path.lowercased()]
+        }
+    }
+
+    private static let maxCachedArchives = 3
     private var extractedArchiveEntries: [ArchiveEntryKey: URL] = [:]
+    private var cachedArchives: [CachedArchive] = []
 
     init() {
         directory = Self.sessionsDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         directory.createDirectory()
+    }
+
+    private func cachedArchive(for archiveURL: URL) throws -> CachedArchive {
+        if let index = cachedArchives.firstIndex(where: { $0.url == archiveURL }) {
+            let cached = cachedArchives[index]
+            if index != cachedArchives.count - 1 {
+                cachedArchives.remove(at: index)
+                cachedArchives.append(cached)
+            }
+            return cached
+        }
+
+        let archive = try Archive(url: archiveURL, accessMode: .read)
+        let cached = CachedArchive(url: archiveURL, archive: archive)
+        if cachedArchives.count >= Self.maxCachedArchives {
+            cachedArchives.removeFirst()
+        }
+        cachedArchives.append(cached)
+        return cached
     }
 
     func store(
@@ -64,8 +125,8 @@ actor ReaderTemporaryPageStore {
             .appendingPathExtension(fileExtension)
 
         do {
-            let archive = try Archive(url: archiveURL, accessMode: .read)
-            guard let entry = archive.entry(at: path) else {
+            let cached = try cachedArchive(for: archiveURL)
+            guard let entry = cached.entry(at: path) else {
                 return nil
             }
 
@@ -77,7 +138,7 @@ actor ReaderTemporaryPageStore {
                 return nil
             }
 
-            _ = try archive.extract(entry, to: fileURL, skipCRC32: true)
+            _ = try cached.archive.extract(entry, to: fileURL, skipCRC32: true)
             extractedArchiveEntries[key] = fileURL
 
             return fileURL
@@ -89,6 +150,8 @@ actor ReaderTemporaryPageStore {
     }
 
     func removeAll() {
+        cachedArchives.removeAll()
+        extractedArchiveEntries.removeAll()
         directory.removeItem()
     }
 

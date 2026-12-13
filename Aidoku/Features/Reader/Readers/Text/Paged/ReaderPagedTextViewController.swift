@@ -41,6 +41,8 @@ class ReaderPagedTextViewController: BaseObservingViewController {
     private var currentCharacterOffset = 0  // Character offset for position restoration after repagination
     private var isLoadingChapter = false  // Prevent race conditions
     private var lastPaginationSize: CGSize = .zero  // Track size to avoid repagination loops
+    private var cachedChapterKey: String?
+    private var cachedChapterText: String?
 
     /// Fixed text insets used by child page view controllers.
     /// Computed once during pagination and kept constant so text doesn't shift
@@ -163,14 +165,18 @@ class ReaderPagedTextViewController: BaseObservingViewController {
         coordinator.animate(alongsideTransition: nil) { [weak self] _ in
             guard let self else { return }
 
+            var layoutModeChanged = false
             if self.usesAutoPageLayout {
                 let newUsesDouble = size.width > size.height
                 if newUsesDouble != self.usesDoublePages {
                     self.usesDoublePages = newUsesDouble
+                    layoutModeChanged = true
                 }
             }
 
-            self.repaginate()
+            if layoutModeChanged || self.lastPaginationSize != self.view.bounds.size {
+                self.repaginate()
+            }
         }
     }
 
@@ -256,6 +262,7 @@ class ReaderPagedTextViewController: BaseObservingViewController {
             let language = chapter?.language ?? viewModel.source?.languages.first
             // Check if any source page has a description
             let sourceHasDescription = viewModel.pages.contains { $0.hasDescription }
+            let firstDescription = sourceHasDescription ? viewModel.pages.lazy.compactMap(\.description).first : nil
             let placeholderPages: [Page] = pages.map { textPage in
                 var page = Page(
                     sourceId: sourceId,
@@ -267,10 +274,7 @@ class ReaderPagedTextViewController: BaseObservingViewController {
                 // Carry description info so the info button appears on every page
                 if sourceHasDescription {
                     page.hasDescription = true
-                    // Copy the actual description from source pages if available
-                    if let desc = viewModel.pages.compactMap({ $0.description }).first {
-                        page.description = desc
-                    }
+                    page.description = firstDescription
                 }
                 return page
             }
@@ -343,10 +347,24 @@ class ReaderPagedTextViewController: BaseObservingViewController {
     }
 
     private func getCurrentText() -> String? {
+        let currentKey = chapter?.key
+        if let currentKey, cachedChapterKey == currentKey, let cachedChapterText {
+            return cachedChapterText
+        }
+
         guard let page = viewModel.pages.first else {
             return nil
         }
 
+        let text = Self.extractText(from: page)
+        if let currentKey, let text {
+            cachedChapterKey = currentKey
+            cachedChapterText = text
+        }
+        return text
+    }
+
+    private nonisolated static func extractText(from page: Page) -> String? {
         // Direct text content
         if let text = page.text {
             return text
@@ -373,8 +391,7 @@ class ReaderPagedTextViewController: BaseObservingViewController {
                     data.append(readData)
                 }
             )
-            let text = String(data: data, encoding: .utf8)
-            return text
+            return String(data: data, encoding: .utf8)
         } catch {
             return nil
         }
@@ -511,6 +528,8 @@ class ReaderPagedTextViewController: BaseObservingViewController {
     func loadChapter(_ chapter: AidokuRunner.Chapter, startPage: Int = 0) async {
         isLoadingChapter = true
         hasPaginated = false
+        cachedChapterKey = nil
+        cachedChapterText = nil
         self.chapter = chapter
 
         await viewModel.loadPages(chapter: chapter)
@@ -531,7 +550,22 @@ class ReaderPagedTextViewController: BaseObservingViewController {
             return
         }
 
+        let firstPage = viewModel.pages.first
+        let extractedText: String? = if let firstPage {
+            if let text = firstPage.text {
+                text
+            } else {
+                await Task.detached(priority: .userInitiated) {
+                    Self.extractText(from: firstPage)
+                }.value
+            }
+        } else {
+            nil
+        }
+
         await MainActor.run {
+            cachedChapterKey = chapter.key
+            cachedChapterText = extractedText
             previousChapter = delegate?.getPreviousChapter()
             nextChapter = delegate?.getNextChapter()
 
@@ -589,6 +623,10 @@ extension ReaderPagedTextViewController: ReaderReaderDelegate {
         if !viewModel.pages.isEmpty, self.chapter == chapter {
             isLoadingChapter = true
             hasPaginated = false
+            if cachedChapterKey != chapter.key {
+                cachedChapterKey = nil
+                cachedChapterText = nil
+            }
             // Store the requested start page - repaginate will use this
             // startPage <= 0 means no history exists - start from beginning
             pendingStartPage = startPage

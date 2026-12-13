@@ -21,6 +21,7 @@ class ReaderTextViewController: BaseViewController {
     private struct ChapterSection {
         let chapter: AidokuRunner.Chapter
         let pages: [Page]
+        let texts: [String?]
         var hostingControllers: [UIHostingController<ReaderTextView>]
         /// Transition view shown after this section's content (between chapters).
         var transitionView: ReaderInfoPageView?
@@ -55,6 +56,7 @@ class ReaderTextViewController: BaseViewController {
     /// When true, suppresses hosting controller size invalidation to prevent
     /// layout passes from undoing offset compensation during bar transitions.
     private var isSafeAreaTransitioning = false
+    private var lastLayoutWidth: CGFloat = 0
 
     // MARK: - Scroll Position Persistence
 
@@ -114,13 +116,20 @@ class ReaderTextViewController: BaseViewController {
         UserDefaults.standard.object(forKey: "Reader.textHorizontalPadding") as? Double ?? 24
     }
 
-    private func createHostingController(page: Page?) -> UIHostingController<ReaderTextView> {
+    private func createHostingController(
+        text: String?,
+        fontFamily: String,
+        fontSize: Double,
+        lineSpacing: Double,
+        horizontalPadding: Double,
+        textColor: Color
+    ) -> UIHostingController<ReaderTextView> {
         let hc = HostingController(
             rootView: ReaderTextView(
-                source: viewModel.source, page: page,
-                fontFamily: currentFontFamily, fontSize: currentFontSize,
-                lineSpacing: currentLineSpacing, horizontalPadding: currentHorizontalPadding,
-                textColor: Color(uiColor: ReaderTextTheme.getCurrentText())
+                source: viewModel.source, text: text,
+                fontFamily: fontFamily, fontSize: fontSize,
+                lineSpacing: lineSpacing, horizontalPadding: horizontalPadding,
+                textColor: textColor
             )
         )
         if #available(iOS 16.0, *) {
@@ -174,14 +183,20 @@ class ReaderTextViewController: BaseViewController {
 
     /// Refreshes all hosting controllers with updated text style values.
     private func refreshTextViews() {
+        let fontFamily = currentFontFamily
+        let fontSize = currentFontSize
+        let lineSpacing = currentLineSpacing
+        let horizontalPadding = currentHorizontalPadding
+        let textColor = Color(uiColor: ReaderTextTheme.getCurrentText())
+
         for section in sections {
             for (index, hc) in section.hostingControllers.enumerated() {
-                let page = section.pages[safe: index]
+                let text = section.texts[safe: index] ?? nil
                 hc.rootView = ReaderTextView(
-                    source: viewModel.source, page: page,
-                    fontFamily: currentFontFamily, fontSize: currentFontSize,
-                    lineSpacing: currentLineSpacing, horizontalPadding: currentHorizontalPadding,
-                    textColor: Color(uiColor: ReaderTextTheme.getCurrentText())
+                    source: viewModel.source, text: text,
+                    fontFamily: fontFamily, fontSize: fontSize,
+                    lineSpacing: lineSpacing, horizontalPadding: horizontalPadding,
+                    textColor: textColor
                 )
                 hc.view.invalidateIntrinsicContentSize()
             }
@@ -223,10 +238,24 @@ class ReaderTextViewController: BaseViewController {
         nextTransitionView = nextView
 
         // Build the initial section from viewModel.pages
+        let fontFamily = currentFontFamily
+        let fontSize = currentFontSize
+        let lineSpacing = currentLineSpacing
+        let horizontalPadding = currentHorizontalPadding
+        let textColor = Color(uiColor: ReaderTextTheme.getCurrentText())
+
         var hostingControllers: [UIHostingController<ReaderTextView>] = []
         let pagesToUse = viewModel.pages.isEmpty ? [viewModel.pages.first].compactMap { $0 } : viewModel.pages
-        for page in pagesToUse {
-            let hc = createHostingController(page: page)
+        let textsToUse = pagesToUse.map(ReaderTextView.loadText)
+        for text in textsToUse {
+            let hc = createHostingController(
+                text: text,
+                fontFamily: fontFamily,
+                fontSize: fontSize,
+                lineSpacing: lineSpacing,
+                horizontalPadding: horizontalPadding,
+                textColor: textColor
+            )
             addChild(hc)
             hc.didMove(toParent: self)
             hostingControllers.append(hc)
@@ -234,7 +263,14 @@ class ReaderTextViewController: BaseViewController {
         }
         // Ensure at least one hosting controller
         if hostingControllers.isEmpty {
-            let hc = createHostingController(page: nil)
+            let hc = createHostingController(
+                text: nil,
+                fontFamily: fontFamily,
+                fontSize: fontSize,
+                lineSpacing: lineSpacing,
+                horizontalPadding: horizontalPadding,
+                textColor: textColor
+            )
             addChild(hc)
             hc.didMove(toParent: self)
             hostingControllers.append(hc)
@@ -243,7 +279,7 @@ class ReaderTextViewController: BaseViewController {
 
         if let ch = chapter ?? viewModel.chapter {
             sections.append(ChapterSection(
-                chapter: ch, pages: pagesToUse,
+                chapter: ch, pages: pagesToUse, texts: textsToUse,
                 hostingControllers: hostingControllers
             ))
         }
@@ -346,8 +382,12 @@ class ReaderTextViewController: BaseViewController {
             return
         }
 
-        for hc in allHostingControllers {
-            hc.view.invalidateIntrinsicContentSize()
+        let currentWidth = view.bounds.width
+        if currentWidth != lastLayoutWidth {
+            lastLayoutWidth = currentWidth
+            for hc in allHostingControllers {
+                hc.view.invalidateIntrinsicContentSize()
+            }
         }
 
         let transHeight = transitionPageHeight
@@ -482,6 +522,11 @@ extension ReaderTextViewController {
         await viewModel.loadPages(chapter: chapter)
         delegate?.setPages(viewModel.pages)
 
+        let pages = viewModel.pages
+        let extractedTexts: [String?] = await Task.detached(priority: .userInitiated) {
+            pages.map(ReaderTextView.loadText)
+        }.value
+
         await MainActor.run {
             previousChapter = delegate?.getPreviousChapter()
             nextChapter = delegate?.getNextChapter()
@@ -490,10 +535,23 @@ extension ReaderTextViewController {
             removeAllSections()
 
             // Build the initial section
-            let pages = viewModel.pages
+            let fontFamily = currentFontFamily
+            let fontSize = currentFontSize
+            let lineSpacing = currentLineSpacing
+            let horizontalPadding = currentHorizontalPadding
+            let textColor = Color(uiColor: ReaderTextTheme.getCurrentText())
+
             var hostingControllers: [UIHostingController<ReaderTextView>] = []
-            for page in pages {
-                let hc = createHostingController(page: page)
+            hostingControllers.reserveCapacity(extractedTexts.count)
+            for text in extractedTexts {
+                let hc = createHostingController(
+                    text: text,
+                    fontFamily: fontFamily,
+                    fontSize: fontSize,
+                    lineSpacing: lineSpacing,
+                    horizontalPadding: horizontalPadding,
+                    textColor: textColor
+                )
                 addChild(hc)
                 hc.didMove(toParent: self)
                 contentStackView.addArrangedSubview(hc.view)
@@ -502,7 +560,7 @@ extension ReaderTextViewController {
             }
 
             sections.append(ChapterSection(
-                chapter: chapter, pages: pages,
+                chapter: chapter, pages: pages, texts: extractedTexts,
                 hostingControllers: hostingControllers
             ))
 
@@ -583,6 +641,10 @@ extension ReaderTextViewController {
                 return
             }
 
+            let extractedTexts: [String?] = await Task.detached(priority: .userInitiated) {
+                newPages.map(ReaderTextView.loadText)
+            }.value
+
             await MainActor.run {
                 // Add an inline transition view after the last section
                 guard let lastSection = sections.last else {
@@ -601,9 +663,23 @@ extension ReaderTextViewController {
                 sections[sections.count - 1].transitionHeightConstraint = tvHeight
 
                 // Create hosting controllers for the new chapter
+                let fontFamily = currentFontFamily
+                let fontSize = currentFontSize
+                let lineSpacing = currentLineSpacing
+                let horizontalPadding = currentHorizontalPadding
+                let textColor = Color(uiColor: ReaderTextTheme.getCurrentText())
+
                 var newHCs: [UIHostingController<ReaderTextView>] = []
-                for page in newPages {
-                    let hc = createHostingController(page: page)
+                newHCs.reserveCapacity(extractedTexts.count)
+                for text in extractedTexts {
+                    let hc = createHostingController(
+                        text: text,
+                        fontFamily: fontFamily,
+                        fontSize: fontSize,
+                        lineSpacing: lineSpacing,
+                        horizontalPadding: horizontalPadding,
+                        textColor: textColor
+                    )
                     addChild(hc)
                     hc.didMove(toParent: self)
                     contentStackView.addArrangedSubview(hc.view)
@@ -612,7 +688,7 @@ extension ReaderTextViewController {
                 }
 
                 sections.append(ChapterSection(
-                    chapter: nextCh, pages: newPages,
+                    chapter: nextCh, pages: newPages, texts: extractedTexts,
                     hostingControllers: newHCs
                 ))
 
@@ -659,15 +735,33 @@ extension ReaderTextViewController {
                 return
             }
 
+            let extractedTexts: [String?] = await Task.detached(priority: .userInitiated) {
+                newPages.map(ReaderTextView.loadText)
+            }.value
+
             await MainActor.run {
                 let screenHeight = transitionPageHeight
                 let oldContentHeight = scrollView.contentSize.height
                 let oldOffset = scrollView.contentOffset.y
 
                 // Create hosting controllers for the new chapter
+                let fontFamily = currentFontFamily
+                let fontSize = currentFontSize
+                let lineSpacing = currentLineSpacing
+                let horizontalPadding = currentHorizontalPadding
+                let textColor = Color(uiColor: ReaderTextTheme.getCurrentText())
+
                 var newHCs: [UIHostingController<ReaderTextView>] = []
-                for page in newPages {
-                    let hc = createHostingController(page: page)
+                newHCs.reserveCapacity(extractedTexts.count)
+                for text in extractedTexts {
+                    let hc = createHostingController(
+                        text: text,
+                        fontFamily: fontFamily,
+                        fontSize: fontSize,
+                        lineSpacing: lineSpacing,
+                        horizontalPadding: horizontalPadding,
+                        textColor: textColor
+                    )
                     addChild(hc)
                     hc.didMove(toParent: self)
                     hc.view.translatesAutoresizingMaskIntoConstraints = false
@@ -691,7 +785,7 @@ extension ReaderTextViewController {
                 contentStackView.insertArrangedSubview(tv, at: newHCs.count)
 
                 let newSection = ChapterSection(
-                    chapter: prevCh, pages: newPages,
+                    chapter: prevCh, pages: newPages, texts: extractedTexts,
                     hostingControllers: newHCs,
                     transitionView: tv,
                     transitionHeightConstraint: tvHeight
