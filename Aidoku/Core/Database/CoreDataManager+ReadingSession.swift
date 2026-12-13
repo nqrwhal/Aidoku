@@ -16,7 +16,9 @@ extension CoreDataManager {
 
     /// Gets all reading session objects.
     func getSessions(context: NSManagedObjectContext) -> [ReadingSessionObject] {
-        (try? context.fetch(ReadingSessionObject.fetchRequest())) ?? []
+        let request = ReadingSessionObject.fetchRequest()
+        request.relationshipKeyPathsForPrefetching = ["history"]
+        return (try? context.fetch(request)) ?? []
     }
 
     func createSession(

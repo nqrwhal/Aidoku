@@ -47,15 +47,19 @@ actor BackupManager {
         "Dictionary"
     ]
 
+    private static let filenameDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return formatter
+    }()
+
     func save(backup: Backup, url: URL? = nil) throws {
         let destination: URL
         if let url {
             destination = url
         } else {
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-            let dateFormatter = DateFormatter()
-            dateFormatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-            destination = Self.directory.appendingPathComponent("aidoku_\(dateFormatter.string(from: backup.date)).aib")
+            destination = Self.directory.appendingPathComponent("aidoku_\(Self.filenameDateFormatter.string(from: backup.date)).aib")
         }
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
@@ -113,12 +117,16 @@ actor BackupManager {
         }
         return await CoreDataManager.shared.container.performBackgroundTask { context in
             let library: [BackupLibraryManga] = if options.libraryEntries {
-                CoreDataManager.shared.getLibraryManga(context: context).map {
+                CoreDataManager.shared.getLibraryManga(
+                    prefetchCategories: options.categories,
+                    context: context
+                ).map {
                     BackupLibraryManga(libraryObject: $0, skipCategories: !options.categories)
                 }
             } else {
                 []
             }
+            context.reset()
             let history: [BackupHistory] = if options.history {
                 CoreDataManager.shared.getHistory(context: context).map {
                     BackupHistory(historyObject: $0)
@@ -126,6 +134,7 @@ actor BackupManager {
             } else {
                 []
             }
+            context.reset()
             let manga: [BackupManga] = if options.libraryEntries {
                 CoreDataManager.shared.getManga(context: context).map {
                     BackupManga(mangaObject: $0)
@@ -133,6 +142,7 @@ actor BackupManager {
             } else {
                 []
             }
+            context.reset()
             let chapters: [BackupChapter] = if options.chapters {
                 CoreDataManager.shared.getChapters(context: context).map {
                     BackupChapter(chapterObject: $0)
@@ -140,6 +150,7 @@ actor BackupManager {
             } else {
                 []
             }
+            context.reset()
             let trackItems: [BackupTrackItem] = if options.tracking {
                 CoreDataManager.shared.getTracks(context: context).compactMap {
                     BackupTrackItem(trackObject: $0)
@@ -152,6 +163,7 @@ actor BackupManager {
             } else {
                 []
             }
+            context.reset()
             let vocabulary: [BackupVocabEntry] = if options.vocabulary {
                 CoreDataManager.shared.getVocab(context: context).compactMap(BackupVocabEntry.init)
             } else {
@@ -351,24 +363,26 @@ extension BackupManager {
             if let backupLibrary = backup.library {
                 let result = await CoreDataManager.shared.container.performBackgroundTask { context in
                     CoreDataManager.shared.clearLibrary(context: context)
-                    let mangaByKey = Dictionary(
-                        CoreDataManager.shared.getManga(context: context).map {
-                            ($0.identifier, $0)
-                        },
-                        uniquingKeysWith: { first, _ in first }
-                    )
-                    let categoryByTitle = Dictionary(
-                        CoreDataManager.shared.getCategories(context: context).compactMap { category in
-                            category.title.map { ($0, category) }
-                        },
-                        uniquingKeysWith: { first, _ in first }
-                    )
-                    for libraryBackupItem in backupLibrary {
-                        let libraryObject = libraryBackupItem.toObject(context: context)
-                        if let manga = mangaByKey[libraryBackupItem.identifier] {
-                            libraryObject.manga = manga
-                            if let categories = libraryBackupItem.categories, !categories.isEmpty {
-                                libraryObject.categories = NSSet(array: categories.compactMap { categoryByTitle[$0] })
+                    if !backupLibrary.isEmpty {
+                        let mangaByKey = Dictionary(
+                            CoreDataManager.shared.getManga(context: context).map {
+                                ($0.identifier, $0)
+                            },
+                            uniquingKeysWith: { first, _ in first }
+                        )
+                        let categoryByTitle = Dictionary(
+                            CoreDataManager.shared.getCategories(context: context).compactMap { category in
+                                category.title.map { ($0, category) }
+                            },
+                            uniquingKeysWith: { first, _ in first }
+                        )
+                        for libraryBackupItem in backupLibrary {
+                            let libraryObject = libraryBackupItem.toObject(context: context)
+                            if let manga = mangaByKey[libraryBackupItem.identifier] {
+                                libraryObject.manga = manga
+                                if let categories = libraryBackupItem.categories, !categories.isEmpty {
+                                    libraryObject.categories = NSSet(array: categories.compactMap { categoryByTitle[$0] })
+                                }
                             }
                         }
                     }
@@ -409,22 +423,24 @@ extension BackupManager {
             if let backupChapters = backup.chapters {
                 let result = await CoreDataManager.shared.container.performBackgroundTask { context in
                     CoreDataManager.shared.clearChapters(context: context)
-                    let mangaByKey = Dictionary(
-                        CoreDataManager.shared.getManga(context: context).map {
-                            ($0.identifier, $0)
-                        },
-                        uniquingKeysWith: { first, _ in first }
-                    )
-                    let historyByKey = Dictionary(
-                        CoreDataManager.shared.getHistory(context: context).map {
-                            ($0.identifier, $0)
-                        },
-                        uniquingKeysWith: { first, _ in first }
-                    )
-                    for backupChapter in backupChapters {
-                        let chapter = backupChapter.toObject(context: context)
-                        chapter.manga = mangaByKey[chapter.identifier.mangaIdentifier]
-                        chapter.history = historyByKey[chapter.identifier]
+                    if !backupChapters.isEmpty {
+                        let mangaByKey = Dictionary(
+                            CoreDataManager.shared.getManga(context: context).map {
+                                ($0.identifier, $0)
+                            },
+                            uniquingKeysWith: { first, _ in first }
+                        )
+                        let historyByKey = Dictionary(
+                            CoreDataManager.shared.getHistory(context: context).map {
+                                ($0.identifier, $0)
+                            },
+                            uniquingKeysWith: { first, _ in first }
+                        )
+                        for backupChapter in backupChapters {
+                            let chapter = backupChapter.toObject(context: context)
+                            chapter.manga = mangaByKey[chapter.identifier.mangaIdentifier]
+                            chapter.history = historyByKey[chapter.identifier]
+                        }
                     }
                     do {
                         try context.save()
@@ -443,15 +459,32 @@ extension BackupManager {
             if let backupUpdates = backup.updates {
                 let result = await CoreDataManager.shared.container.performBackgroundTask { context in
                     CoreDataManager.shared.clearUpdates(context: context)
-                    let chaptersByKey = Dictionary(
-                        CoreDataManager.shared.getChapters(context: context).map {
-                            ($0.identifier, $0)
-                        },
-                        uniquingKeysWith: { first, _ in first }
-                    )
-                    for backupUpdate in backupUpdates {
-                        let update = backupUpdate.toObject(context: context)
-                        update.chapter = chaptersByKey[update.identifier]
+                    if !backupUpdates.isEmpty {
+                        var chapterKeysByManga: [MangaIdentifier: Set<String>] = [:]
+                        for backupUpdate in backupUpdates {
+                            let mangaId = MangaIdentifier(sourceKey: backupUpdate.sourceId, mangaKey: backupUpdate.mangaId)
+                            chapterKeysByManga[mangaId, default: []].insert(backupUpdate.chapterId)
+                        }
+                        var chaptersByKey: [ChapterIdentifier: ChapterObject] = Dictionary(minimumCapacity: backupUpdates.count)
+                        let chunkSize = 500
+                        for (mangaId, chapterKeys) in chapterKeysByManga {
+                            let keyArray = Array(chapterKeys)
+                            for start in stride(from: 0, to: keyArray.count, by: chunkSize) {
+                                let chunk = Array(keyArray[start..<min(start + chunkSize, keyArray.count)])
+                                let request = ChapterObject.fetchRequest()
+                                request.predicate = NSPredicate(
+                                    format: "sourceId == %@ AND mangaId == %@ AND id IN %@",
+                                    mangaId.sourceKey, mangaId.mangaKey, chunk
+                                )
+                                for chapter in (try? context.fetch(request)) ?? [] where chaptersByKey[chapter.identifier] == nil {
+                                    chaptersByKey[chapter.identifier] = chapter
+                                }
+                            }
+                        }
+                        for backupUpdate in backupUpdates {
+                            let update = backupUpdate.toObject(context: context)
+                            update.chapter = chaptersByKey[update.identifier]
+                        }
                     }
                     do {
                         try context.save()
@@ -470,19 +503,21 @@ extension BackupManager {
             if let backupSessions = backup.readingSessions {
                 let result = await CoreDataManager.shared.container.performBackgroundTask { context in
                     CoreDataManager.shared.clearSessions(context: context)
-                    let historyByKey = Dictionary(
-                        CoreDataManager.shared.getHistory(context: context).map {
-                            ($0.identifier, $0)
-                        },
-                        uniquingKeysWith: { first, _ in first }
-                    )
-                    for backupSession in backupSessions {
-                        // ensure data is valid
-                        guard backupSession.endDate > backupSession.startDate && backupSession.pagesRead > 0 else {
-                            continue
+                    if !backupSessions.isEmpty {
+                        let historyByKey = Dictionary(
+                            CoreDataManager.shared.getHistory(context: context).map {
+                                ($0.identifier, $0)
+                            },
+                            uniquingKeysWith: { first, _ in first }
+                        )
+                        for backupSession in backupSessions {
+                            // ensure data is valid
+                            guard backupSession.endDate > backupSession.startDate && backupSession.pagesRead > 0 else {
+                                continue
+                            }
+                            let session = backupSession.toObject(context: context)
+                            session.history = historyByKey[backupSession.identifier]
                         }
-                        let session = backupSession.toObject(context: context)
-                        session.history = historyByKey[backupSession.identifier]
                     }
                     do {
                         try context.save()
