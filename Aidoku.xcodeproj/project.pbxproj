@@ -725,13 +725,9 @@
 				minimumVersion = 3.1.1;
 			};
 		};
-		FBFDF5F62DF799180064F603 /* XCRemoteSwiftPackageReference "AidokuRunner" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/Aidoku/AidokuRunner";
-			requirement = {
-				branch = main;
-				kind = branch;
-			};
+		FBFDF5F62DF799180064F603 /* XCLocalSwiftPackageReference "../AidokuRunner" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../AidokuRunner;
 		};
 /* End XCRemoteSwiftPackageReference section */
 

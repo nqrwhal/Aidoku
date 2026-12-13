@@ -173,11 +173,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         DataLoader.sharedUrlCache.diskCapacity = 0
 
         let pipeline = ImagePipeline(delegate: self) {
-            let dataLoader: DataLoader = {
-                let config = URLSessionConfiguration.default
-                config.urlCache = nil
-                return DataLoader(configuration: config)
-            }()
+            let dataLoader = CloudflareImageDataLoader()
             let dataCache = try? DataCache(name: "app.aidoku.Aidoku.datacache") // disk cache
             let imageCache = Nuke.ImageCache() // memory cache
             dataCache?.sizeLimit = 500 * 1024 * 1024

@@ -22,22 +22,10 @@ extension InterpreterConfiguration {
                 }
 
                 do {
-                    let (data, response) = try await URLSession.shared.data(for: request)
-
-                    let httpResponse = response as? HTTPURLResponse
-                    if let httpResponse {
-                        // check if cloudflare blocked the request
-                        if CloudflareHandler.shared.shouldHandle(response: httpResponse, data: data) {
-                            do {
-                                return try await CloudflareHandler.shared.handle(request: request)
-                            } catch let error as CloudflareHandler.HandleError {
-                                LogManager.logger.error("Failed to handle CloudFlare: \(error)")
-                                return (data, response)
-                            }
-                        }
-                    }
-
-                    return (data, response)
+                    return try await CloudflareHandler.shared.perform(request: request, sourceId: sourceId)
+                } catch let error as CloudflareHandler.HandleError {
+                    LogManager.logger.error("Failed to handle CloudFlare: \(error)")
+                    return try await URLSession.shared.data(for: request)
                 } catch {
                     LogManager.logger.error("Error performing network request for \(sourceId): \(error)")
                     throw error
@@ -104,17 +92,26 @@ extension AidokuRunner.Source {
             )
         }
         let cookies = HTTPCookie.requestHeaderFields(with: HTTPCookieStorage.shared.allCookies(for: url) ?? [])
-        for (key, value) in cookies {
-            if key == "Cookie" {
-                var cookieString = value
-                // keep cookies in original request
-                if let oldCookie = request.value(forHTTPHeaderField: "Cookie") {
-                    cookieString += "; " + oldCookie
+        if let storedCookie = cookies["Cookie"] {
+            var merged: [String: String] = [:]
+            for pair in storedCookie.split(separator: ";") {
+                let parts = pair.split(separator: "=", maxSplits: 1)
+                if parts.count == 2 {
+                    merged[parts[0].trimmingCharacters(in: .whitespaces)] = String(parts[1])
                 }
-                request.setValue(cookieString, forHTTPHeaderField: "Cookie")
-            } else {
-                request.setValue(value, forHTTPHeaderField: key)
             }
+            if let oldCookie = request.value(forHTTPHeaderField: "Cookie") {
+                for pair in oldCookie.split(separator: ";") {
+                    let parts = pair.split(separator: "=", maxSplits: 1)
+                    if parts.count == 2 {
+                        merged[parts[0].trimmingCharacters(in: .whitespaces)] = String(parts[1])
+                    }
+                }
+            }
+            request.setValue(
+                merged.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "; "),
+                forHTTPHeaderField: "Cookie"
+            )
         }
         return request
     }

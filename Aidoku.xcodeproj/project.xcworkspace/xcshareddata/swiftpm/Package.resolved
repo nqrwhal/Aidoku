@@ -1,15 +1,6 @@
 {
-  "originHash" : "2a03085cc27e6126636f23e5314c8863e452ac74984aadf2747627a82b4f8612",
+  "originHash" : "17b113f21b45efe429546d59247129c277098e53fe5537a762b63d03dde39c43",
   "pins" : [
-    {
-      "identity" : "aidokurunner",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/Aidoku/AidokuRunner",
-      "state" : {
-        "branch" : "main",
-        "revision" : "2ed3f0d395be0c3ee9ebe238e2ffcead0094613f"
-      }
-    },
     {
       "identity" : "gifu",
       "kind" : "remoteSourceControl",
