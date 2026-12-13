@@ -1085,6 +1085,10 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
         currentPosition = position
 
         if pages == lastReportedPages && totalPages == lastReportedTotalPages {
+            if toolbarView.isDisplayingPreviewPage {
+                toolbarView.updatePageLabels()
+                toolbarView.updateSliderPosition()
+            }
             return
         }
         lastReportedPages = pages

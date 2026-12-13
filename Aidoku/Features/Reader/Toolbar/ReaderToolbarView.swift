@@ -18,15 +18,17 @@ class ReaderToolbarView: UIView {
             }
         }
     }
+    private(set) var isDisplayingPreviewPage = false
+
     var currentPage: Int? {
         didSet {
-            guard oldValue != currentPage else { return }
+            guard oldValue != currentPage || isDisplayingPreviewPage else { return }
             updatePageLabels()
         }
     }
     var totalPages: Int? {
         didSet {
-            guard oldValue != totalPages else { return }
+            guard oldValue != totalPages || isDisplayingPreviewPage else { return }
             updatePageLabels()
         }
     }
@@ -122,11 +124,13 @@ class ReaderToolbarView: UIView {
         } else if page < 1 {
             page = 1
         }
+        isDisplayingPreviewPage = true
         currentPageLabel.text = String(format: NSLocalizedString("%i_OF_%i"), page, totalPages)
         currentPageValue = page
     }
 
     func updatePageLabels() {
+        isDisplayingPreviewPage = false
         guard var currentPage = currentPage, let totalPages = totalPages else {
             currentPageLabel.text = nil
             pagesLeftLabel.text = nil
