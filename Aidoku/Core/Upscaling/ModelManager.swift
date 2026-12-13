@@ -60,31 +60,38 @@ actor ModelManager {
         metadata.size = nil
         let metadataData = try JSONEncoder().encode(metadata)
 
+        let fm = FileManager.default
         if fileName.hasSuffix(".mlpackage") {
-            // download as a zip
-            let tempZipURL = fileURL.appendingPathExtension("zip")
+            // stream zip directly to disk to avoid buffering tens of MB in RAM
             let tempModelURL = fileURL.appendingPathExtension("download")
-            let fm = FileManager.default
+            let (downloadedZipURL, _) = try await URLSession.shared.download(from: url.appendingPathExtension("zip"))
             defer {
-                try? fm.removeItem(at: tempZipURL)
+                try? fm.removeItem(at: downloadedZipURL)
                 try? fm.removeItem(at: tempModelURL)
             }
-            let (data, _) = try await URLSession.shared.data(from: url.appendingPathExtension("zip"))
-            try data.write(to: tempZipURL, options: .atomic)
 
             // unzip before removing an existing installation
-            try fm.unzipItem(at: tempZipURL, to: tempModelURL)
+            try fm.unzipItem(at: downloadedZipURL, to: tempModelURL)
             if fm.fileExists(atPath: fileURL.path) {
                 try fm.removeItem(at: fileURL)
             }
             try fm.moveItem(at: tempModelURL, to: fileURL)
         } else {
-            // download as a single file (.mlmodel)
-            let (data, _) = try await URLSession.shared.data(from: url)
-            try data.write(to: fileURL, options: .atomic)
+            // stream single .mlmodel file directly to disk
+            let (downloadedFileURL, _) = try await URLSession.shared.download(from: url)
+            defer {
+                try? fm.removeItem(at: downloadedFileURL)
+            }
+            if fm.fileExists(atPath: fileURL.path) {
+                try fm.removeItem(at: fileURL)
+            }
+            try fm.moveItem(at: downloadedFileURL, to: fileURL)
         }
 
         imageModelCache[fileName] = nil
+        if let compiledURL = try? compiledModelURL(forModelFile: fileName) {
+            try? fm.removeItem(at: compiledURL)
+        }
 
         let metadataURL = try metadataURL(forModelFile: fileName)
         try metadataData.write(to: metadataURL, options: .atomic)
@@ -101,6 +108,10 @@ actor ModelManager {
         if let metadataURL = try? metadataURL(forModelFile: fileName) {
             try? FileManager.default.removeItem(at: metadataURL)
         }
+        // remove cached compiled model
+        if let compiledURL = try? compiledModelURL(forModelFile: fileName) {
+            try? FileManager.default.removeItem(at: compiledURL)
+        }
         // remove from cache
         imageModelCache[fileName] = nil
     }
@@ -115,6 +126,7 @@ actor ModelManager {
             return []
         }
 
+        let decoder = JSONDecoder()
         return files.compactMap { file in
             guard file.hasSuffix(".mlpackage") || file.hasSuffix(".mlmodel") else { return nil }  // only show models
 
@@ -125,7 +137,7 @@ actor ModelManager {
             var info: ModelInfo?
             if
                 let data = try? Data(contentsOf: URL(fileURLWithPath: metadataPath)),
-                let meta = try? JSONDecoder().decode(ModelInfo.self, from: data)
+                let meta = try? decoder.decode(ModelInfo.self, from: data)
             {
                 info = meta
                 info?.file = file  // ensure file field is just the local file name
@@ -246,6 +258,43 @@ extension ModelManager {
         try modelsDirectory().appendingPathComponent(fileName + ".json")
     }
 
+    // get the directory where compiled CoreML models are cached
+    private func compiledModelsDirectory() throws -> URL {
+        let dir = FileManager.default.cachesDirectory.appendingPathComponent("CompiledModels", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func compiledModelURL(forModelFile fileName: String) throws -> URL {
+        try compiledModelsDirectory().appendingPathComponent(fileName + ".mlmodelc", isDirectory: true)
+    }
+
+    private func loadOrCompileMLModel(at fileURL: URL, fileName: String) throws -> MLModel {
+        let fm = FileManager.default
+        if let cachedCompiledURL = try? compiledModelURL(forModelFile: fileName) {
+            if fm.fileExists(atPath: cachedCompiledURL.path) {
+                if let cachedModel = try? MLModel(contentsOf: cachedCompiledURL) {
+                    return cachedModel
+                }
+                // Recompile if cached .mlmodelc is stale or incompatible after an OS update
+                try? fm.removeItem(at: cachedCompiledURL)
+            }
+            let tempCompiledURL = try MLModel.compileModel(at: fileURL)
+            do {
+                try fm.moveItem(at: tempCompiledURL, to: cachedCompiledURL)
+                return try MLModel(contentsOf: cachedCompiledURL)
+            } catch {
+                defer { try? fm.removeItem(at: tempCompiledURL) }
+                return try MLModel(contentsOf: tempCompiledURL)
+            }
+        }
+        let compiledURL = try MLModel.compileModel(at: fileURL)
+        defer { try? fm.removeItem(at: compiledURL) }
+        return try MLModel(contentsOf: compiledURL)
+    }
+
     // load a usable instance of an image model from the disk
     private func loadModel(info: ModelInfo) throws -> ImageProcessingModel? {
         let modelsDir = try modelsDirectory()
@@ -271,9 +320,8 @@ extension ModelManager {
 
         guard let modelType = info.type else { return nil }
 
-        // load coreml model
-        let compiledUrl = try MLModel.compileModel(at: fileURL)
-        let mlModel = try MLModel(contentsOf: compiledUrl)
+        // load or compile coreml model (persisting .mlmodelc in Caches across launches)
+        let mlModel = try loadOrCompileMLModel(at: fileURL, fileName: fileName)
         let model: ImageProcessingModel?
 
         let config = info.config?.compactMapValues { $0.toRaw() } ?? [:]

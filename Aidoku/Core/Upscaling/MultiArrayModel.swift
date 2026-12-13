@@ -71,7 +71,8 @@ extension MultiArrayModel {
         var bufferPool: [MLMultiArray] = (0..<poolSize).compactMap { _ in
             try? MLMultiArray(shape: shape, dataType: .float32)
         }
-        let bufferSemaphore = DispatchSemaphore(value: poolSize)
+        guard !bufferPool.isEmpty else { return nil }
+        let bufferSemaphore = DispatchSemaphore(value: bufferPool.count)
         let bufferPoolLock = NSLock()
 
         func getBuffer() -> MLMultiArray {
@@ -92,6 +93,7 @@ extension MultiArrayModel {
         // expand image by the shrink size
         let expwidth = Int(image.width) + 2 * shrinkSize
         let expheight = Int(image.height) + 2 * shrinkSize
+        let expPlane = expwidth * expheight
         let expandedImage = image.expand(
             shrinkSize: shrinkSize,
             preserveGrayscale: preserveGrayscale
@@ -103,31 +105,33 @@ extension MultiArrayModel {
 
         // feed expanded image data into blocks of MLMultiArrays
         let multiArrayStream = AsyncStream<(Int, MLMultiArray)> { continuation in
-
             Task.detached {
-                for (i, rect) in rects.enumerated() {
-                    let x = Int(rect.origin.x)
-                    let y = Int(rect.origin.y)
-                    let multi = getBuffer()
-                    let floatPtr = multi.dataPointer.assumingMemoryBound(to: Float32.self)
-                    for yExp in y..<(y + blockAndShrink) {
-                        guard yExp >= 0 else { continue }
-                        for xExp in x..<(x + blockAndShrink) {
-                            guard xExp >= 0 else { continue }
-                            let baseIdx = (yExp - y) * blockAndShrink + (xExp - x)
-                            // channel 0
-                            floatPtr[baseIdx] = Float32(expanded[yExp * expwidth + xExp])
-                            // channel 1
-                            floatPtr[baseIdx + channelStride] = Float32(
-                                expanded[yExp * expwidth + xExp + expwidth * expheight]
-                            )
-                            // channel 2
-                            floatPtr[baseIdx + channelStride * 2] = Float32(
-                                expanded[yExp * expwidth + xExp + expwidth * expheight * 2]
-                            )
+                expanded.withUnsafeBufferPointer { expBuf in
+                    guard let expBase = expBuf.baseAddress else { return }
+                    for (i, rect) in rects.enumerated() {
+                        let x = Int(rect.origin.x)
+                        let y = Int(rect.origin.y)
+                        let multi = getBuffer()
+                        let floatPtr = multi.dataPointer.assumingMemoryBound(to: Float32.self)
+                        let yStart = max(0, y)
+                        let yEnd = min(expheight, y + blockAndShrink)
+                        let xStart = max(0, x)
+                        let xEnd = min(expwidth, x + blockAndShrink)
+                        let copyWidth = xEnd - xStart
+                        if copyWidth > 0 && yStart < yEnd {
+                            let dstXOffset = xStart - x
+                            for channel in 0..<3 {
+                                let srcChannelBase = expBase.advanced(by: channel * expPlane)
+                                let dstChannelBase = floatPtr.advanced(by: channel * channelStride)
+                                for yExp in yStart..<yEnd {
+                                    let srcRow = srcChannelBase.advanced(by: yExp * expwidth + xStart)
+                                    let dstRow = dstChannelBase.advanced(by: (yExp - y) * blockAndShrink + dstXOffset)
+                                    dstRow.update(from: srcRow, count: copyWidth)
+                                }
+                            }
                         }
+                        continuation.yield((i, multi))
                     }
-                    continuation.yield((i, multi))
                 }
                 continuation.finish()
             }
@@ -136,9 +140,12 @@ extension MultiArrayModel {
         // feed image block arrays into the model
         let predictionStream = AsyncStream<(Int, MLMultiArray)> { [inputName, outputName] continuation in
             Task.detached {
+                let inputProvider = MLInput(name: inputName)
                 for await (i, multi) in multiArrayStream {
                     var buffer = multi
-                    if let prediction = try? self.mlmodel.prediction(inputName: inputName, outputName: outputName, input: buffer) {
+                    inputProvider.input = buffer
+                    if let outFeatures = try? self.mlmodel.prediction(from: inputProvider),
+                       let prediction = outFeatures.featureValue(for: outputName)?.multiArrayValue {
                         buffer = prediction
                     } else {
                         LogManager.logger.error("Failed to get output from multiarray model")
@@ -150,50 +157,45 @@ extension MultiArrayModel {
             }
         }
 
-        // helper to send values from [0,1] to [0,255] and clamp
-        func normalizeAccelerate(
-            _ src: UnsafePointer<Float32>, _ dst: UnsafeMutablePointer<UInt8>, count: Int
-        ) {
-            var scale: Float32 = 255
-            var minVal: Float32 = 0
-            var maxVal: Float32 = 255
-            var tempMul = [Float32](repeating: 0, count: count)
-            var tempClip = [Float32](repeating: 0, count: count)
-            // multiply by 255
-            vDSP_vsmul(src, 1, &scale, &tempMul, 1, vDSP_Length(count))
-            // clamp to [0,255]
-            vDSP_vclip(&tempMul, 1, &minVal, &maxVal, &tempClip, 1, vDSP_Length(count))
-            // convert to u8
-            vDSP_vfixu8(&tempClip, 1, dst, 1, vDSP_Length(count))
+        // allocate zero-copy output buffer directly in CFMutableData
+        let byteCount = outWidth * outHeight * channels
+        guard
+            let cfbuffer = CFDataCreateMutable(nil, byteCount),
+            let outBase = { () -> UnsafeMutablePointer<UInt8>? in
+                CFDataSetLength(cfbuffer, byteCount)
+                return CFDataGetMutableBytePtr(cfbuffer)
+            }()
+        else {
+            return nil
         }
+        outBase.initialize(repeating: 0, count: byteCount)
 
-        // process final output
-        var imgData: [UInt8] = [UInt8](repeating: 0, count: outWidth * outHeight * channels)
+        // reuse single scratch buffers across all tiles and channels (saves ~400MB/page)
+        let blockCount = outBlockSize * outBlockSize
+        var tempFloat = [Float32](repeating: 0, count: blockCount)
+        var tempBlock = [UInt8](repeating: 0, count: blockCount)
 
-        await withTaskGroup(of: Void.self) { group in
-            for await (i, prediction) in predictionStream {
-                group.addTask {
-                    let rect = rects[i]
-                    let originX = Int(rect.origin.x) * outScale
-                    let originY = Int(rect.origin.y) * outScale
-                    let dataPointer = prediction.dataPointer.assumingMemoryBound(to: Float32.self)
-                    for channel in 0..<3 {
-                        let channelOffset = outBlockSize * outBlockSize * channel
-                        let src = dataPointer.advanced(by: channelOffset)
-                        let count = outBlockSize * outBlockSize
-                        // use temporary buffer for this channel's output
-                        var tempBlock = [UInt8](repeating: 0, count: count)
-                        normalizeAccelerate(src, &tempBlock, count: count)
-                        // write to output image buffer
-                        for srcY in 0..<outBlockSize {
-                            for srcX in 0..<outBlockSize {
-                                let destX = originX + srcX
-                                let destY = originY + srcY
-                                let destIndex = (destY * outWidth + destX) * channels + channel
-                                let srcIndex = srcY * outBlockSize + srcX
-                                guard destIndex >= 0, srcIndex >= 0 else { continue }
-                                imgData[destIndex] = tempBlock[srcIndex]
-                            }
+        for await (i, prediction) in predictionStream {
+            let rect = rects[i]
+            let originX = Int(rect.origin.x) * outScale
+            let originY = Int(rect.origin.y) * outScale
+            let dataPointer = prediction.dataPointer.assumingMemoryBound(to: Float32.self)
+            let yStart = max(0, -originY)
+            let yEnd = min(outBlockSize, outHeight - originY)
+            let xStart = max(0, -originX)
+            let xEnd = min(outBlockSize, outWidth - originX)
+            guard yStart < yEnd, xStart < xEnd else { continue }
+
+            for channel in 0..<3 {
+                let src = dataPointer.advanced(by: blockCount * channel)
+                normalizeAccelerate(src, &tempBlock, count: blockCount, scratch: &tempFloat)
+                tempBlock.withUnsafeBufferPointer { blockBuf in
+                    guard let blockPtr = blockBuf.baseAddress else { return }
+                    for srcY in yStart..<yEnd {
+                        let destRowBase = ((originY + srcY) * outWidth + originX) * channels + channel
+                        let srcRowBase = srcY * outBlockSize
+                        for srcX in xStart..<xEnd {
+                            outBase[destRowBase + srcX * channels] = blockPtr[srcRowBase + srcX]
                         }
                     }
                 }
@@ -202,17 +204,14 @@ extension MultiArrayModel {
 
         applyGrayscaleMask(
             expandedImage.grayscaleMask,
-            to: &imgData,
+            to: outBase,
             width: outWidth,
             height: outHeight,
-            sourceWidth: width
+            sourceWidth: width,
+            sourceHeight: height
         )
 
-        // create final cgimage from imgData buffer
-        guard
-            let cfbuffer = CFDataCreate(nil, &imgData, outWidth * outHeight * channels),
-            let dataProvider = CGDataProvider(data: cfbuffer)
-        else {
+        guard let dataProvider = CGDataProvider(data: cfbuffer) else {
             return nil
         }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -291,45 +290,63 @@ extension MultiArrayModel {
             return nil
         }
 
+        let inputProvider = MLInput(name: inputName, input: input)
         let inputPointer = input.dataPointer.assumingMemoryBound(to: Float32.self)
         let ramp = cosineRamp(length: outOverlap)
-        var imageData = [UInt8](repeating: 0, count: outWidth * outHeight * channels)
+
+        // allocate zero-copy output buffer directly in CFMutableData
+        let byteCount = outWidth * outHeight * channels
+        guard
+            let cfbuffer = CFDataCreateMutable(nil, byteCount),
+            let outBase = { () -> UnsafeMutablePointer<UInt8>? in
+                CFDataSetLength(cfbuffer, byteCount)
+                return CFDataGetMutableBytePtr(cfbuffer)
+            }()
+        else {
+            return nil
+        }
+        outBase.initialize(repeating: 0, count: byteCount)
+
         let predictionChannelStride = outTileSize * outTileSize
         var channelData = [UInt8](repeating: 0, count: predictionChannelStride)
-        var multiplied = [Float32](repeating: 0, count: predictionChannelStride)
-        var clipped = [Float32](repeating: 0, count: predictionChannelStride)
+        var scratchFloat = [Float32](repeating: 0, count: predictionChannelStride)
+        let rowBytes = outWidth * channels
+        var rowData = [UInt8](repeating: 0, count: rowBytes * outTileSize)
 
         for (rowIndex, originY) in yStarts.enumerated() {
             if Task.isCancelled { return nil }
 
             let inputHeight = min(blockSize, height - originY)
             let outputHeight = inputHeight * scale
-            var rowData = [UInt8](repeating: 0, count: outWidth * outputHeight * channels)
 
             for (columnIndex, originX) in xStarts.enumerated() {
                 if Task.isCancelled { return nil }
 
-                for channel in 0..<3 {
-                    let sourceOffset = channel * sourceChannelStride
-                    let inputOffset = channel * inputChannelStride
-                    for inputY in 0..<blockSize {
-                        let sourceY = min(originY + inputY, height - 1)
-                        for inputX in 0..<blockSize {
-                            let sourceX = min(originX + inputX, width - 1)
-                            inputPointer[inputOffset + inputY * blockSize + inputX] = Float32(
-                                source[sourceOffset + sourceY * width + sourceX]
-                            )
+                let copyWidth = min(blockSize, width - originX)
+                source.withUnsafeBufferPointer { srcBuf in
+                    guard let srcBase = srcBuf.baseAddress else { return }
+                    for channel in 0..<3 {
+                        let srcChannel = srcBase.advanced(by: channel * sourceChannelStride)
+                        let dstChannel = inputPointer.advanced(by: channel * inputChannelStride)
+                        for inputY in 0..<blockSize {
+                            let sourceY = min(originY + inputY, height - 1)
+                            let srcRow = srcChannel.advanced(by: sourceY * width + originX)
+                            let dstRow = dstChannel.advanced(by: inputY * blockSize)
+                            dstRow.update(from: srcRow, count: copyWidth)
+                            if copyWidth < blockSize {
+                                let padValue = srcRow[copyWidth - 1]
+                                for inputX in copyWidth..<blockSize {
+                                    dstRow[inputX] = padValue
+                                }
+                            }
                         }
                     }
                 }
 
                 let prediction: MLMultiArray
                 do {
-                    guard let output = try mlmodel.prediction(
-                        inputName: inputName,
-                        outputName: outputName,
-                        input: input
-                    ) else {
+                    let outFeatures = try mlmodel.prediction(from: inputProvider)
+                    guard let output = outFeatures.featureValue(for: outputName)?.multiArrayValue else {
                         LogManager.logger.error("Multiarray model returned no output")
                         return nil
                     }
@@ -339,37 +356,39 @@ extension MultiArrayModel {
                     return nil
                 }
 
-                let outputWidth = min(blockSize, width - originX) * scale
+                let outputWidth = copyWidth * scale
                 guard prediction.count >= predictionChannelStride * 3 else {
                     LogManager.logger.error("Multiarray model returned an unexpected output shape")
                     return nil
                 }
                 let predictionPointer = prediction.dataPointer.assumingMemoryBound(to: Float32.self)
+                let blendWidth = columnIndex > 0 ? min(outOverlap, outputWidth) : 0
+                let destOriginX = originX * scale
 
                 for channel in 0..<3 {
                     normalizeAccelerate(
                         predictionPointer.advanced(by: channel * predictionChannelStride),
                         &channelData,
                         count: predictionChannelStride,
-                        multiplied: &multiplied,
-                        clipped: &clipped
+                        scratch: &scratchFloat
                     )
 
-                    for outputY in 0..<outputHeight {
-                        let sourceRow = outputY * outTileSize
-                        let destinationRow = outputY * outWidth
-                        for outputX in 0..<outputWidth {
-                            let destinationX = originX * scale + outputX
-                            let destinationIndex = (destinationRow + destinationX) * channels + channel
-                            let value = channelData[sourceRow + outputX]
-                            if columnIndex > 0 && outputX < outOverlap {
-                                let weight = ramp[outputX]
-                                let previous = Float(rowData[destinationIndex])
-                                rowData[destinationIndex] = UInt8(
-                                    (previous * (1 - weight) + Float(value) * weight).rounded()
-                                )
-                            } else {
-                                rowData[destinationIndex] = value
+                    rowData.withUnsafeMutableBufferPointer { rowBuf in
+                        channelData.withUnsafeBufferPointer { chanBuf in
+                            guard let rowPtr = rowBuf.baseAddress, let chanPtr = chanBuf.baseAddress else { return }
+                            for outputY in 0..<outputHeight {
+                                let sourceRow = outputY * outTileSize
+                                let destRowBase = (outputY * outWidth + destOriginX) * channels + channel
+                                for outputX in 0..<blendWidth {
+                                    let destinationIndex = destRowBase + outputX * channels
+                                    let weight = ramp[outputX]
+                                    let previous = Float(rowPtr[destinationIndex])
+                                    let value = Float(chanPtr[sourceRow + outputX])
+                                    rowPtr[destinationIndex] = UInt8((previous * (1 - weight) + value * weight).rounded())
+                                }
+                                for outputX in blendWidth..<outputWidth {
+                                    rowPtr[destRowBase + outputX * channels] = chanPtr[sourceRow + outputX]
+                                }
                             }
                         }
                     }
@@ -377,41 +396,42 @@ extension MultiArrayModel {
             }
 
             let destinationOriginY = originY * scale
-            for outputY in 0..<outputHeight {
-                let destinationY = destinationOriginY + outputY
-                let rowSourceOffset = outputY * outWidth * channels
-                let imageDestinationOffset = destinationY * outWidth * channels
-                if rowIndex > 0 && outputY < outOverlap {
-                    let weight = ramp[outputY]
-                    for offset in 0..<(outWidth * channels) where offset % channels != 3 {
-                        let destinationIndex = imageDestinationOffset + offset
-                        let previous = Float(imageData[destinationIndex])
-                        let value = Float(rowData[rowSourceOffset + offset])
-                        imageData[destinationIndex] = UInt8(
-                            (previous * (1 - weight) + value * weight).rounded()
-                        )
+            rowData.withUnsafeBufferPointer { rowBuf in
+                guard let rowPtr = rowBuf.baseAddress else { return }
+                for outputY in 0..<outputHeight {
+                    let destinationY = destinationOriginY + outputY
+                    let rowSourceOffset = outputY * rowBytes
+                    let imageDestinationOffset = destinationY * rowBytes
+                    if rowIndex > 0 && outputY < outOverlap {
+                        let weight = ramp[outputY]
+                        let invWeight = 1 - weight
+                        let dstRow = outBase.advanced(by: imageDestinationOffset)
+                        let srcRow = rowPtr.advanced(by: rowSourceOffset)
+                        var offset = 0
+                        while offset < rowBytes {
+                            dstRow[offset] = UInt8((Float(dstRow[offset]) * invWeight + Float(srcRow[offset]) * weight).rounded())
+                            dstRow[offset + 1] = UInt8((Float(dstRow[offset + 1]) * invWeight + Float(srcRow[offset + 1]) * weight).rounded())
+                            dstRow[offset + 2] = UInt8((Float(dstRow[offset + 2]) * invWeight + Float(srcRow[offset + 2]) * weight).rounded())
+                            offset += 4
+                        }
+                    } else {
+                        outBase.advanced(by: imageDestinationOffset)
+                            .update(from: rowPtr.advanced(by: rowSourceOffset), count: rowBytes)
                     }
-                } else {
-                    imageData.replaceSubrange(
-                        imageDestinationOffset..<(imageDestinationOffset + outWidth * channels),
-                        with: rowData[rowSourceOffset..<(rowSourceOffset + outWidth * channels)]
-                    )
                 }
             }
         }
 
         applyGrayscaleMask(
             expandedImage.grayscaleMask,
-            to: &imageData,
+            to: outBase,
             width: outWidth,
             height: outHeight,
-            sourceWidth: width
+            sourceWidth: width,
+            sourceHeight: height
         )
 
-        guard
-            let buffer = CFDataCreate(nil, &imageData, imageData.count),
-            let dataProvider = CGDataProvider(data: buffer)
-        else {
+        guard let dataProvider = CGDataProvider(data: cfbuffer) else {
             return nil
         }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -435,15 +455,18 @@ extension MultiArrayModel {
         _ source: UnsafePointer<Float32>,
         _ destination: UnsafeMutablePointer<UInt8>,
         count: Int,
-        multiplied: inout [Float32],
-        clipped: inout [Float32]
+        scratch: inout [Float32]
     ) {
         var scale: Float32 = 255
         var minimum: Float32 = 0
         var maximum: Float32 = 255
-        vDSP_vsmul(source, 1, &scale, &multiplied, 1, vDSP_Length(count))
-        vDSP_vclip(&multiplied, 1, &minimum, &maximum, &clipped, 1, vDSP_Length(count))
-        vDSP_vfixu8(&clipped, 1, destination, 1, vDSP_Length(count))
+        let length = vDSP_Length(count)
+        scratch.withUnsafeMutableBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            vDSP_vsmul(source, 1, &scale, ptr, 1, length)
+            vDSP_vclip(ptr, 1, &minimum, &maximum, ptr, 1, length)
+            vDSP_vfixu8(ptr, 1, destination, 1, length)
+        }
     }
 
     private func tileStarts(for length: Int, overlap: Int) -> [Int] {
@@ -466,52 +489,56 @@ extension MultiArrayModel {
 
     private func applyGrayscaleMask(
         _ mask: [UInt8]?,
-        to imageData: inout [UInt8],
+        to outBase: UnsafeMutablePointer<UInt8>,
         width: Int,
         height: Int,
-        sourceWidth: Int
+        sourceWidth: Int,
+        sourceHeight: Int
     ) {
         guard let mask, scale > 0 else { return }
 
         let channels = 4
-        for y in 0..<height {
-            let sourceY = y / scale
-            for x in 0..<width {
-                let sourceX = x / scale
-                guard mask[sourceY * sourceWidth + sourceX] != 0 else { continue }
-
-                let index = (y * width + x) * channels
-                let red = Int(imageData[index])
-                let green = Int(imageData[index + 1])
-                let blue = Int(imageData[index + 2])
-                let luminance = UInt8((54 * red + 183 * green + 19 * blue + 128) >> 8)
-                imageData[index] = luminance
-                imageData[index + 1] = luminance
-                imageData[index + 2] = luminance
+        let blockScale = scale
+        mask.withUnsafeBufferPointer { maskBuf in
+            guard let maskPtr = maskBuf.baseAddress else { return }
+            for sourceY in 0..<sourceHeight {
+                let maskRow = sourceY * sourceWidth
+                let outYStart = sourceY * blockScale
+                let outYEnd = min(outYStart + blockScale, height)
+                for sourceX in 0..<sourceWidth {
+                    guard maskPtr[maskRow + sourceX] != 0 else { continue }
+                    let outXStart = sourceX * blockScale
+                    let outXEnd = min(outXStart + blockScale, width)
+                    for y in outYStart..<outYEnd {
+                        let rowBase = y * width * channels
+                        for x in outXStart..<outXEnd {
+                            let index = rowBase + x * channels
+                            let red = Int(outBase[index])
+                            let green = Int(outBase[index + 1])
+                            let blue = Int(outBase[index + 2])
+                            let luminance = UInt8((54 * red + 183 * green + 19 * blue + 128) >> 8)
+                            outBase[index] = luminance
+                            outBase[index + 1] = luminance
+                            outBase[index + 2] = luminance
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 private class MLInput: MLFeatureProvider {
-    var input: MLMultiArray
+    var input: MLMultiArray?
     var featureNames: Set<String>
 
     func featureValue(for featureName: String) -> MLFeatureValue? {
-        MLFeatureValue(multiArray: input)
+        input.map { MLFeatureValue(multiArray: $0) }
     }
 
-    init(name: String, input: MLMultiArray) {
+    init(name: String, input: MLMultiArray? = nil) {
         self.input = input
         self.featureNames = [name]
-    }
-}
-
-private extension MLModel {
-    func prediction(inputName: String, outputName: String, input: MLMultiArray) throws -> MLMultiArray? {
-        let inputProvider = MLInput(name: inputName, input: input)
-        let outFeatures = try self.prediction(from: inputProvider)
-        return outFeatures.featureValue(for: outputName)?.multiArrayValue
     }
 }
 
@@ -520,18 +547,22 @@ private extension CGImage {
     func expand(shrinkSize: Int, preserveGrayscale: Bool) -> (pixels: [Float], grayscaleMask: [UInt8]?) {
         let clipEta8: Float = 0.00196078411
 
-        let exwidth = width + 2 * shrinkSize
-        let exheight = height + 2 * shrinkSize
+        let mainW = width
+        let mainH = height
+        let pixelCount = mainW * mainH
+        let exwidth = mainW + 2 * shrinkSize
+        let exheight = mainH + 2 * shrinkSize
+        let exPlane = exwidth * exheight
 
         // extract rgba pixel data
-        var u8Array = [UInt8](repeating: 0, count: width * height * 4)
+        var u8Array = [UInt8](repeating: 0, count: pixelCount * 4)
         u8Array.withUnsafeMutableBytes { u8Pointer in
             let context = CGContext(
                 data: u8Pointer.baseAddress,
-                width: width,
-                height: height,
+                width: mainW,
+                height: mainH,
                 bitsPerComponent: 8,
-                bytesPerRow: 4 * width,
+                bytesPerRow: 4 * mainW,
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             )
@@ -540,218 +571,131 @@ private extension CGImage {
                 in: CGRect(
                     x: 0,
                     y: 0,
-                    width: width,
-                    height: height
+                    width: mainW,
+                    height: mainH
                 )
             )
         }
 
-        // process main image area
-        let mainW = width
-        let mainH = height
-        let mainOffsetX = shrinkSize
-        let mainOffsetY = shrinkSize
-
-        var arr = [Float](repeating: 0, count: 3 * exwidth * exheight)
-        let grayscaleMask: [UInt8]? = if preserveGrayscale {
-            createGrayscaleMask(pixelData: u8Array)
-        } else {
-            []
+        let grayscaleMask: [UInt8]? = preserveGrayscale ? createGrayscaleMask(pixelData: u8Array) : nil
+        var arr = [Float](repeating: 0, count: 3 * exPlane)
+        guard pixelCount > 0 else {
+            return (pixels: arr, grayscaleMask: grayscaleMask)
         }
 
-        var rArr = [Float](repeating: 0, count: mainW * mainH)
-        var gArr = [Float](repeating: 0, count: mainW * mainH)
-        var bArr = [Float](repeating: 0, count: mainW * mainH)
+        var scaleFactor: Float = 1 / 255
+        var eta = clipEta8
+        let vLen = vDSP_Length(pixelCount)
 
-        u8Array.withUnsafeBufferPointer { buf in
-            guard let src = buf.baseAddress else { return }
-            var scale: Float = 1 / 255
-            var eta = clipEta8
-            // red
-            var tempR = [Float](repeating: 0, count: mainW * mainH)
-            var tempR2 = [Float](repeating: 0, count: mainW * mainH)
-            vDSP_vfltu8(src, 4, &tempR, 1, vDSP_Length(mainW * mainH))
-            vDSP_vsmsa(&tempR, 1, &scale, &eta, &tempR2, 1, vDSP_Length(mainW * mainH))
-            rArr = tempR2
-            // green
-            var tempG = [Float](repeating: 0, count: mainW * mainH)
-            var tempG2 = [Float](repeating: 0, count: mainW * mainH)
-            vDSP_vfltu8(src.advanced(by: 1), 4, &tempG, 1, vDSP_Length(mainW * mainH))
-            vDSP_vsmsa(&tempG, 1, &scale, &eta, &tempG2, 1, vDSP_Length(mainW * mainH))
-            gArr = tempG2
-            // blue
-            var tempB = [Float](repeating: 0, count: mainW * mainH)
-            var tempB2 = [Float](repeating: 0, count: mainW * mainH)
-            vDSP_vfltu8(src.advanced(by: 2), 4, &tempB, 1, vDSP_Length(mainW * mainH))
-            vDSP_vsmsa(&tempB, 1, &scale, &eta, &tempB2, 1, vDSP_Length(mainW * mainH))
-            bArr = tempB2
+        if shrinkSize == 0 {
+            // Fast path: convert RGBA directly into planar `arr` in-place (zero intermediate float buffers)
+            u8Array.withUnsafeBufferPointer { u8Buf in
+                arr.withUnsafeMutableBufferPointer { arrBuf in
+                    guard let src = u8Buf.baseAddress, let dst = arrBuf.baseAddress else { return }
+                    for channel in 0..<3 {
+                        let planeDst = dst.advanced(by: channel * exPlane)
+                        vDSP_vfltu8(src.advanced(by: channel), 4, planeDst, 1, vLen)
+                        vDSP_vsmsa(planeDst, 1, &scaleFactor, &eta, planeDst, 1, vLen)
+                    }
+                }
+            }
+            return (pixels: arr, grayscaleMask: grayscaleMask)
         }
 
-        // copy to expanded array
-        for channel in 0..<3 {
-            let srcArr = channel == 0 ? rArr : (channel == 1 ? gArr : bArr)
-            for y in 0..<mainH {
-                let srcRow = y * mainW
-                let dstStart = (channel * exwidth * exheight) + (mainOffsetY + y) * exwidth + mainOffsetX
-                arr[dstStart..<dstStart + mainW].withUnsafeMutableBufferPointer { dstBuf in
-                    srcArr[srcRow..<srcRow + mainW].withUnsafeBufferPointer { srcBuf in
-                        if let srcAddress = srcBuf.baseAddress {
-                            dstBuf.baseAddress?.update(from: srcAddress, count: mainW)
+        // With shrinkSize > 0, reuse a single channel scratch buffer and fill borders via direct pointer writes
+        var channelScratch = [Float](repeating: 0, count: pixelCount)
+        u8Array.withUnsafeBufferPointer { u8Buf in
+            channelScratch.withUnsafeMutableBufferPointer { scratchBuf in
+                arr.withUnsafeMutableBufferPointer { arrBuf in
+                    guard
+                        let src = u8Buf.baseAddress,
+                        let scratch = scratchBuf.baseAddress,
+                        let dst = arrBuf.baseAddress
+                    else { return }
+
+                    let rightStart = mainW + shrinkSize
+                    let bottomStart = mainH + shrinkSize
+
+                    for channel in 0..<3 {
+                        vDSP_vfltu8(src.advanced(by: channel), 4, scratch, 1, vLen)
+                        vDSP_vsmsa(scratch, 1, &scaleFactor, &eta, scratch, 1, vLen)
+
+                        let plane = dst.advanced(by: channel * exPlane)
+
+                        // Copy main interior rows and fill left/right borders per row
+                        for y in 0..<mainH {
+                            let srcRow = scratch.advanced(by: y * mainW)
+                            let dstRow = plane.advanced(by: (shrinkSize + y) * exwidth)
+                            dstRow.advanced(by: shrinkSize).update(from: srcRow, count: mainW)
+
+                            let leftVal = srcRow[0] - clipEta8
+                            for x in 0..<shrinkSize {
+                                dstRow[x] = leftVal
+                            }
+                            let rightVal = srcRow[mainW - 1] - clipEta8
+                            for x in rightStart..<exwidth {
+                                dstRow[x] = rightVal
+                            }
+                        }
+
+                        // Build first top border row (including TL and TR corners) and memcpy to remaining top rows
+                        let topRow0 = plane
+                        let tlVal = scratch[0] - clipEta8
+                        let trVal = scratch[mainW - 1] - clipEta8
+                        for x in 0..<shrinkSize {
+                            topRow0[x] = tlVal
+                        }
+                        for x in 0..<mainW {
+                            topRow0[shrinkSize + x] = scratch[x] - clipEta8
+                        }
+                        for x in rightStart..<exwidth {
+                            topRow0[x] = trVal
+                        }
+                        for y in 1..<shrinkSize {
+                            plane.advanced(by: y * exwidth).update(from: topRow0, count: exwidth)
+                        }
+
+                        // Build first bottom border row (including BL and BR corners) and memcpy to remaining bottom rows
+                        let bottomSrcRow = scratch.advanced(by: (mainH - 1) * mainW)
+                        let botRow0 = plane.advanced(by: bottomStart * exwidth)
+                        let blVal = bottomSrcRow[0] - clipEta8
+                        let brVal = bottomSrcRow[mainW - 1] - clipEta8
+                        for x in 0..<shrinkSize {
+                            botRow0[x] = blVal
+                        }
+                        for x in 0..<mainW {
+                            botRow0[shrinkSize + x] = bottomSrcRow[x] - clipEta8
+                        }
+                        for x in rightStart..<exwidth {
+                            botRow0[x] = brVal
+                        }
+                        for y in (bottomStart + 1)..<exheight {
+                            plane.advanced(by: y * exwidth).update(from: botRow0, count: exwidth)
                         }
                     }
                 }
             }
         }
 
-        // helper to fill a region with a color
-        func fillRegion(channel: Int, xRange: Range<Int>, yRange: Range<Int>, value: Float) {
-            let base = channel * exwidth * exheight
-            for y in yRange {
-                let rowStart = base + y * exwidth
-                arr.replaceSubrange(
-                    rowStart + xRange.lowerBound..<rowStart + xRange.upperBound,
-                    with: repeatElement(value, count: xRange.count)
-                )
-            }
-        }
-
-        // process sides and corners
-        // top left
-        let tlR = rArr[0] - clipEta8
-        let tlG = gArr[0] - clipEta8
-        let tlB = bArr[0] - clipEta8
-        fillRegion(channel: 0, xRange: 0..<shrinkSize, yRange: 0..<shrinkSize, value: tlR)
-        fillRegion(channel: 1, xRange: 0..<shrinkSize, yRange: 0..<shrinkSize, value: tlG)
-        fillRegion(channel: 2, xRange: 0..<shrinkSize, yRange: 0..<shrinkSize, value: tlB)
-        // top right
-        let trR = rArr[mainW - 1] - clipEta8
-        let trG = gArr[mainW - 1] - clipEta8
-        let trB = bArr[mainW - 1] - clipEta8
-        fillRegion(
-            channel: 0,
-            xRange: width + shrinkSize..<width + 2 * shrinkSize,
-            yRange: 0..<shrinkSize, value: trR
-        )
-        fillRegion(
-            channel: 1,
-            xRange: width + shrinkSize..<width + 2 * shrinkSize,
-            yRange: 0..<shrinkSize, value: trG
-        )
-        fillRegion(
-            channel: 2,
-            xRange: width + shrinkSize..<width + 2 * shrinkSize,
-            yRange: 0..<shrinkSize, value: trB
-        )
-        // bottom left
-        let blR = rArr[(mainH - 1) * mainW] - clipEta8
-        let blG = gArr[(mainH - 1) * mainW] - clipEta8
-        let blB = bArr[(mainH - 1) * mainW] - clipEta8
-        fillRegion(
-            channel: 0,
-            xRange: 0..<shrinkSize,
-            yRange: height + shrinkSize..<height + 2 * shrinkSize, value: blR
-        )
-        fillRegion(
-            channel: 1,
-            xRange: 0..<shrinkSize,
-            yRange: height + shrinkSize..<height + 2 * shrinkSize, value: blG
-        )
-        fillRegion(
-            channel: 2,
-            xRange: 0..<shrinkSize,
-            yRange: height + shrinkSize..<height + 2 * shrinkSize, value: blB
-        )
-        // bottom right
-        let brR = rArr[mainW * mainH - 1] - clipEta8
-        let brG = gArr[mainW * mainH - 1] - clipEta8
-        let brB = bArr[mainW * mainH - 1] - clipEta8
-        fillRegion(
-            channel: 0,
-            xRange: width + shrinkSize..<width + 2 * shrinkSize,
-            yRange: height + shrinkSize..<height + 2 * shrinkSize, value: brR
-        )
-        fillRegion(
-            channel: 1,
-            xRange: width + shrinkSize..<width + 2 * shrinkSize,
-            yRange: height + shrinkSize..<height + 2 * shrinkSize, value: brG
-        )
-        fillRegion(
-            channel: 2,
-            xRange: width + shrinkSize..<width + 2 * shrinkSize,
-            yRange: height + shrinkSize..<height + 2 * shrinkSize, value: brB
-        )
-
-        // top and bottom sides
-        for x in 0..<width {
-            let rTop = rArr[x] - clipEta8
-            let gTop = gArr[x] - clipEta8
-            let bTop = bArr[x] - clipEta8
-            let rBot = rArr[(mainH - 1) * mainW + x] - clipEta8
-            let gBot = gArr[(mainH - 1) * mainW + x] - clipEta8
-            let bBot = bArr[(mainH - 1) * mainW + x] - clipEta8
-            let xx = x + shrinkSize
-            fillRegion(channel: 0, xRange: xx..<xx + 1, yRange: 0..<shrinkSize, value: rTop)
-            fillRegion(channel: 1, xRange: xx..<xx + 1, yRange: 0..<shrinkSize, value: gTop)
-            fillRegion(channel: 2, xRange: xx..<xx + 1, yRange: 0..<shrinkSize, value: bTop)
-            fillRegion(
-                channel: 0,
-                xRange: xx..<xx + 1,
-                yRange: height + shrinkSize..<height + 2 * shrinkSize, value: rBot
-            )
-            fillRegion(
-                channel: 1,
-                xRange: xx..<xx + 1,
-                yRange: height + shrinkSize..<height + 2 * shrinkSize, value: gBot
-            )
-            fillRegion(
-                channel: 2,
-                xRange: xx..<xx + 1,
-                yRange: height + shrinkSize..<height + 2 * shrinkSize, value: bBot
-            )
-        }
-
-        // left and right sides
-        for y in 0..<height {
-            let rLeft = rArr[y * mainW] - clipEta8
-            let gLeft = gArr[y * mainW] - clipEta8
-            let bLeft = bArr[y * mainW] - clipEta8
-            let rRight = rArr[y * mainW + mainW - 1] - clipEta8
-            let gRight = gArr[y * mainW + mainW - 1] - clipEta8
-            let bRight = bArr[y * mainW + mainW - 1] - clipEta8
-            let yy = y + shrinkSize
-            fillRegion(channel: 0, xRange: 0..<shrinkSize, yRange: yy..<yy + 1, value: rLeft)
-            fillRegion(channel: 1, xRange: 0..<shrinkSize, yRange: yy..<yy + 1, value: gLeft)
-            fillRegion(channel: 2, xRange: 0..<shrinkSize, yRange: yy..<yy + 1, value: bLeft)
-            fillRegion(
-                channel: 0,
-                xRange: width + shrinkSize..<width + 2 * shrinkSize,
-                yRange: yy..<yy + 1, value: rRight
-            )
-            fillRegion(
-                channel: 1,
-                xRange: width + shrinkSize..<width + 2 * shrinkSize,
-                yRange: yy..<yy + 1, value: gRight
-            )
-            fillRegion(
-                channel: 2,
-                xRange: width + shrinkSize..<width + 2 * shrinkSize,
-                yRange: yy..<yy + 1, value: bRight
-            )
-        }
-
         return (pixels: arr, grayscaleMask: grayscaleMask)
     }
 
     private func createGrayscaleMask(pixelData: [UInt8]) -> [UInt8] {
-        var mask = [UInt8](repeating: 0, count: width * height)
-        for index in mask.indices {
-            let offset = index * 4
-            let red = Int(pixelData[offset])
-            let green = Int(pixelData[offset + 1])
-            let blue = Int(pixelData[offset + 2])
-            let maximum = max(red, max(green, blue))
-            let minimum = min(red, min(green, blue))
-            mask[index] = maximum - minimum <= 2 ? 1 : 0
+        let count = width * height
+        var mask = [UInt8](repeating: 0, count: count)
+        pixelData.withUnsafeBufferPointer { srcBuf in
+            mask.withUnsafeMutableBufferPointer { dstBuf in
+                guard let src = srcBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                for index in 0..<count {
+                    let offset = index * 4
+                    let red = Int(src[offset])
+                    let green = Int(src[offset + 1])
+                    let blue = Int(src[offset + 2])
+                    let maximum = max(red, max(green, blue))
+                    let minimum = min(red, min(green, blue))
+                    dst[index] = maximum - minimum <= 2 ? 1 : 0
+                }
+            }
         }
         return mask
     }

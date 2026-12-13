@@ -12,15 +12,14 @@ import CoreImage
 import Vision
 
 class ImageModel: ImageProcessingModel {
-    private let model: MLModel
+    private let vnModel: VNCoreMLModel
 
     required init?(model: MLModel, config: [String: Any]) {
-        self.model = model
+        guard let vnModel = try? VNCoreMLModel(for: model) else { return nil }
+        self.vnModel = vnModel
     }
 
     func process(_ image: CGImage) async -> CGImage? {
-        guard let vnModel = try? VNCoreMLModel(for: model) else { return nil }
-
         let request = VNCoreMLRequest(model: vnModel)
         request.imageCropAndScaleOption = .scaleFill
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
