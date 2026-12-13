@@ -73,11 +73,12 @@ struct MangaUpdatesView: View {
         .navigationTitle(NSLocalizedString("MANGA_UPDATES"))
         .onReceive(NotificationCenter.default.publisher(for: .mangaUpdatesViewed)) { notification in
             guard let objects = notification.object as? [MangaUpdateItem] else { return }
+            let viewedMangaIds = Set(objects.map { $0.chapterId.mangaIdentifier })
 
             for section in 0..<entries.count {
                 for item in 0..<entries[section].items.count {
                     guard let manga = entries[section].items[item].updates.first?.manga else { continue }
-                    if objects.contains(where: { $0.chapterId.mangaIdentifier == manga.identifier }) {
+                    if viewedMangaIds.contains(manga.identifier) {
                         for i in 0..<entries[section].items[item].updates.count {
                             entries[section].items[item].updates[i].viewed = true
                         }
@@ -135,23 +136,48 @@ struct MangaUpdatesView: View {
 
 extension MangaUpdatesView {
     private func loadNewEntries() async {
-        let newUpdates = await CoreDataManager.shared.container.performBackgroundTask { [offset] context in
-            CoreDataManager.shared.getRecentMangaUpdates(limit: limit, offset: offset, context: context).compactMap {
-                if let mangaObj = CoreDataManager.shared.getManga(
-                    mangaId: $0.identifier.mangaIdentifier,
-                    context: context
-                ) {
-                    return UpdateInfo(
-                        id: $0.id,
-                        chapterIdentifier: $0.identifier,
-                        date: $0.date ?? Date(),
-                        manga: mangaObj.toNewManga(),
-                        chapter: $0.chapter?.toChapter(),
-                        viewed: $0.viewed
-                    )
+        let newUpdates: [UpdateInfo] = await CoreDataManager.shared.container.performBackgroundTask { [offset] context in
+            let updates = CoreDataManager.shared.getRecentMangaUpdates(limit: limit, offset: offset, context: context)
+            guard !updates.isEmpty else { return [] }
+
+            var mangaById: [MangaIdentifier: AidokuRunner.Manga] = [:]
+            var missingBySource: [String: Set<String>] = [:]
+            for update in updates {
+                let mangaId = update.identifier.mangaIdentifier
+                if mangaById[mangaId] != nil { continue }
+                if let mangaObj = update.chapter?.manga,
+                   mangaObj.sourceId == mangaId.sourceKey,
+                   mangaObj.id == mangaId.mangaKey
+                {
+                    mangaById[mangaId] = mangaObj.toNewManga()
                 } else {
-                    return nil
+                    missingBySource[mangaId.sourceKey, default: []].insert(mangaId.mangaKey)
                 }
+            }
+
+            for (sourceKey, mangaKeys) in missingBySource {
+                let uncachedKeys = mangaKeys.filter { mangaById[.init(sourceKey: sourceKey, mangaKey: $0)] == nil }
+                guard !uncachedKeys.isEmpty else { continue }
+                let request = MangaObject.fetchRequest()
+                request.predicate = NSPredicate(format: "sourceId == %@ AND id IN %@", sourceKey, Array(uncachedKeys))
+                for mangaObj in (try? context.fetch(request)) ?? [] {
+                    let id = mangaObj.identifier
+                    if mangaById[id] == nil {
+                        mangaById[id] = mangaObj.toNewManga()
+                    }
+                }
+            }
+
+            return updates.compactMap { update in
+                guard let manga = mangaById[update.identifier.mangaIdentifier] else { return nil }
+                return UpdateInfo(
+                    id: update.id,
+                    chapterIdentifier: update.identifier,
+                    date: update.date ?? Date(),
+                    manga: manga,
+                    chapter: update.chapter?.toChapter(),
+                    viewed: update.viewed
+                )
             }
         }
         guard !newUpdates.isEmpty else {
@@ -163,6 +189,8 @@ extension MangaUpdatesView {
             return
         }
 
+        let calendar = Calendar.autoupdatingCurrent
+        let endOfDay = Date.endOfDay()
         let newUpdatesGrouped = Dictionary(grouping: newUpdates, by: \.manga.identifier)
         var updatesDict: [Int: [MangaIdentifier: [UpdateInfo]]] = entries
             .reduce(into: [:]) {
@@ -172,10 +200,10 @@ extension MangaUpdatesView {
             }
         for obj in newUpdatesGrouped {
             for info in obj.value.sorted(by: { $0.date < $1.date }) {
-                let day = Calendar.autoupdatingCurrent.dateComponents(
-                    Set([Calendar.Component.day]),
+                let day = calendar.dateComponents(
+                    [.day],
                     from: info.date,
-                    to: Date.endOfDay()
+                    to: endOfDay
                 ).day ?? 0
 
                 var updatesOfTheDay = updatesDict[day] ?? [:]
@@ -214,7 +242,7 @@ extension MangaUpdatesView {
         if !AppSettings.general.incognitoMode.get() {
             Task {
                 await CoreDataManager.shared.setOpened(mangaId: manga.identifier)
-                NotificationCenter.default.post(name: .updateLibrary, object: nil)
+                NotificationCenter.default.post(name: .openedManga, object: manga.identifier)
             }
         }
     }

@@ -36,6 +36,7 @@ extension CoreDataManager {
     func getRecentMangaUpdates(limit: Int, offset: Int, context: NSManagedObjectContext) -> [MangaUpdateObject] {
         let request = MangaUpdateObject.fetchRequest()
         request.sortDescriptors = [NSSortDescriptor(key: "date", ascending: false)]
+        request.relationshipKeyPathsForPrefetching = ["chapter", "chapter.manga"]
         request.fetchLimit = limit
         request.fetchOffset = offset
         return (try? context.fetch(request)) ?? []
@@ -45,10 +46,40 @@ extension CoreDataManager {
         chapterId: ChapterIdentifier,
         context: NSManagedObjectContext
     ) -> Bool {
-        getMangaUpdate(
-            chapterId: chapterId,
-            context: context
-        ) != nil
+        let request = MangaUpdateObject.fetchRequest()
+        request.predicate = NSPredicate(
+            format: "chapterId == %@ AND mangaId == %@ AND sourceId == %@ ",
+            chapterId.chapterKey, chapterId.mangaKey, chapterId.sourceKey
+        )
+        request.fetchLimit = 1
+        return (try? context.count(for: request)) ?? 0 > 0
+    }
+
+    /// Batch-fetch existing MangaUpdate chapter IDs for a manga.
+    func existingMangaUpdateChapterIds(
+        mangaId: MangaIdentifier,
+        chapterIds: [String],
+        context: NSManagedObjectContext
+    ) -> Set<String> {
+        guard !chapterIds.isEmpty else { return [] }
+        var existing = Set<String>()
+        let chunkSize = 500
+        for start in stride(from: 0, to: chapterIds.count, by: chunkSize) {
+            let chunk = Array(chapterIds[start..<min(start + chunkSize, chapterIds.count)])
+            let request = NSFetchRequest<NSDictionary>(entityName: "MangaUpdate")
+            request.resultType = .dictionaryResultType
+            request.predicate = NSPredicate(
+                format: "sourceId == %@ AND mangaId == %@ AND chapterId IN %@",
+                mangaId.sourceKey, mangaId.mangaKey, chunk
+            )
+            request.propertiesToFetch = ["chapterId"]
+            for row in (try? context.fetch(request)) ?? [] {
+                if let id = row["chapterId"] as? String {
+                    existing.insert(id)
+                }
+            }
+        }
+        return existing
     }
 
     /// Creates a new manga update object if does not exist

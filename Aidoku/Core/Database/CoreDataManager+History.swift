@@ -80,6 +80,7 @@ extension CoreDataManager {
             NSSortDescriptor(key: "dateRead", ascending: false),
             NSSortDescriptor(key: "chapter.chapter", ascending: false)
         ]
+        request.relationshipKeyPathsForPrefetching = ["chapter", "chapter.manga"]
         request.fetchLimit = limit
         request.fetchOffset = offset
         return (try? context.fetch(request)) ?? []
