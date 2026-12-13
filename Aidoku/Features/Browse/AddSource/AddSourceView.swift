@@ -82,14 +82,14 @@ struct AddSourceView: View {
                         let filteredSources = if searchText.isEmpty {
                             externalSources
                         } else {
-                            externalSources.filter {
-                                let fields: [String] = [$0.name.lowercased()]
-                                    + $0.altNames.map({ $0.lowercased() })
-                                    + $0.urls.map({ $0.lowercased() })
-                                return fields
-                                    .contains {
-                                        $0.contains(searchText.lowercased())
-                                    }
+                            externalSources.filter { source in
+                                if source.name.range(of: searchText, options: .caseInsensitive) != nil {
+                                    return true
+                                }
+                                if source.altNames.contains(where: { $0.range(of: searchText, options: .caseInsensitive) != nil }) {
+                                    return true
+                                }
+                                return source.urls.contains(where: { $0.range(of: searchText, options: .caseInsensitive) != nil })
                             }
                         }
                         if filteredSources.isEmpty {
@@ -315,26 +315,24 @@ struct AddSourceView: View {
     }
 
     func checkAllSourcesInstalled() async -> Bool {
-        let installedSources = await  SourceManager.shared.getSourceInfos(sorted: false)
-        return !allExternalSources.contains { source in
-            !installedSources.contains(where: { $0.sourceId == source.id })
-        }
+        let installedKeys = await SourceManager.shared.getInstalledSourceKeys()
+        return allExternalSources.allSatisfy { installedKeys.contains($0.id) }
     }
 
     func filterExternalSources() async -> ([SourceInfo], allSourcesInstalled: Bool) {
         guard let appVersionString = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         else { return ([], true) }
         let appVersion = SemanticVersion(appVersionString)
-        let selectedLanguages = AppSettings.browse.languages.get()
-        let contentRatings = AppSettings.browse.contentRatings.get()
+        let selectedLanguages = Set(AppSettings.browse.languages.get())
+        let contentRatings = Set(AppSettings.browse.contentRatings.get())
 
         var allSourcesInstalled = true
 
-        let installedSources = await SourceManager.shared.getSourceInfos()
+        let installedKeys = await SourceManager.shared.getInstalledSourceKeys()
         let result = allExternalSources
             .compactMap { info -> SourceInfo? in
                 // strip installed sources from external list
-                if installedSources.contains(where: { $0.sourceId == info.id }) {
+                if installedKeys.contains(info.id) {
                     return nil
                 }
                 // this source isn't installed
@@ -358,7 +356,15 @@ struct AddSourceView: View {
                     return nil
                 }
                 // hide unselected languages
-                if !selectedLanguages.contains(where: { info.languages?.contains($0) ?? (info.lang == $0) }) {
+                if let languages = info.languages {
+                    if !languages.contains(where: { selectedLanguages.contains($0) }) {
+                        return nil
+                    }
+                } else if let lang = info.lang {
+                    if !selectedLanguages.contains(lang) {
+                        return nil
+                    }
+                } else {
                     return nil
                 }
                 return info.toInfo()

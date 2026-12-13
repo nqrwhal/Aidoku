@@ -14,8 +14,21 @@ extension SearchContentView {
         struct SearchResult: Identifiable, Equatable {
             let source: AidokuRunner.Source
             let result: AidokuRunner.MangaPageResult
+            let links: [AidokuRunner.HomeComponent.Value.Link]
+            let entriesHash: Int
 
             var id: String { source.id }
+
+            init(source: AidokuRunner.Source, result: AidokuRunner.MangaPageResult) {
+                self.source = source
+                self.result = result
+                self.links = result.entries.map { $0.intoLink() }
+                var hasher = Hasher()
+                for entry in result.entries {
+                    hasher.combine(entry)
+                }
+                self.entriesHash = hasher.finalize()
+            }
 
             static func == (lhs: SearchResult, rhs: SearchResult) -> Bool {
                 lhs.id == rhs.id
@@ -94,16 +107,14 @@ extension SearchContentView.ViewModel {
                 isLoading = true
 
                 let filteredSources: [AidokuRunner.Source] = filteredSources()
+                let filteredSourceKeys = Set(filteredSources.map(\.key))
 
                 // remove filtered out sources
-                results.removeAll { result in
-                    !filteredSources.contains(where: { $0.key == result.source.key })
-                }
+                results.removeAll { !filteredSourceKeys.contains($0.source.key) }
 
                 // add sources that weren't included before
-                let newSources = filteredSources.filter { source in
-                    !results.contains(where: { $0.source.key == source.key })
-                }
+                let existingResultKeys = Set(results.map(\.source.key))
+                let newSources = filteredSources.filter { !existingResultKeys.contains($0.key) }
                 await appendFetchedData(query: searchQuery, sources: newSources)
             }
         }
@@ -132,39 +143,71 @@ extension SearchContentView.ViewModel {
     }
 
     private func filteredSources() -> [AidokuRunner.Source] {
-        sources.filter { source in
-            for filter in filters {
-                switch filter {
-                    case .multiselect(let id, let included, let excluded):
-                        switch id {
-                            case "contentRating":
-                                let includedRatings = included.compactMap { SourceContentRating(string: $0) }
-                                let excludedRatings = excluded.compactMap { SourceContentRating(string: $0) }
-                                let sourceRating = source.contentRating
-                                if !includedRatings.isEmpty && !includedRatings.contains(sourceRating) {
-                                    return false
-                                } else if !excludedRatings.isEmpty && excludedRatings.contains(sourceRating) {
-                                    return false
-                                }
-                            case "languages":
-                                let sourceLanguages = source.getSelectedLanguages()
-                                if !included.isEmpty && !sourceLanguages.contains(where: { included.contains($0) }) {
-                                    return false
-                                } else if !excluded.isEmpty && sourceLanguages.contains(where: { excluded.contains($0) }) {
-                                    return false
-                                }
-                            case "sources":
-                                let sourceKey = source.key
-                                if !included.isEmpty && !included.contains(sourceKey) {
-                                    return false
-                                } else if !excluded.isEmpty && excluded.contains(sourceKey) {
-                                    return false
-                                }
-                            default:
-                                continue
-                        }
-                    default:
-                        continue
+        guard !filters.isEmpty else { return sources }
+
+        var ratingChecks: [(included: Set<SourceContentRating>, excluded: Set<SourceContentRating>)] = []
+        var languageChecks: [(included: Set<String>, excluded: Set<String>)] = []
+        var sourceKeyChecks: [(included: Set<String>, excluded: Set<String>)] = []
+
+        for filter in filters {
+            guard case let .multiselect(id, included, excluded) = filter else { continue }
+            switch id {
+                case "contentRating":
+                    let inc = Set(included.compactMap { SourceContentRating(string: $0) })
+                    let exc = Set(excluded.compactMap { SourceContentRating(string: $0) })
+                    if !inc.isEmpty || !exc.isEmpty {
+                        ratingChecks.append((inc, exc))
+                    }
+                case "languages":
+                    let inc = Set(included)
+                    let exc = Set(excluded)
+                    if !inc.isEmpty || !exc.isEmpty {
+                        languageChecks.append((inc, exc))
+                    }
+                case "sources":
+                    let inc = Set(included)
+                    let exc = Set(excluded)
+                    if !inc.isEmpty || !exc.isEmpty {
+                        sourceKeyChecks.append((inc, exc))
+                    }
+                default:
+                    continue
+            }
+        }
+
+        if ratingChecks.isEmpty && languageChecks.isEmpty && sourceKeyChecks.isEmpty {
+            return sources
+        }
+
+        return sources.filter { source in
+            if !ratingChecks.isEmpty {
+                let sourceRating = source.contentRating
+                for check in ratingChecks {
+                    if !check.included.isEmpty && !check.included.contains(sourceRating) {
+                        return false
+                    } else if !check.excluded.isEmpty && check.excluded.contains(sourceRating) {
+                        return false
+                    }
+                }
+            }
+            if !sourceKeyChecks.isEmpty {
+                let sourceKey = source.key
+                for check in sourceKeyChecks {
+                    if !check.included.isEmpty && !check.included.contains(sourceKey) {
+                        return false
+                    } else if !check.excluded.isEmpty && check.excluded.contains(sourceKey) {
+                        return false
+                    }
+                }
+            }
+            if !languageChecks.isEmpty {
+                let sourceLanguages = source.getSelectedLanguages()
+                for check in languageChecks {
+                    if !check.included.isEmpty && !sourceLanguages.contains(where: { check.included.contains($0) }) {
+                        return false
+                    } else if !check.excluded.isEmpty && sourceLanguages.contains(where: { check.excluded.contains($0) }) {
+                        return false
+                    }
                 }
             }
             return true

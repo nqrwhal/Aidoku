@@ -36,27 +36,40 @@ class BrowseViewModel {
 
     func loadPinnedSources() async {
         let installedSources = storedInstalledSources ?? installedSources
-        var defaultPinnedSources = AppSettings.browse.pinnedList.get()
+        let installedById = Dictionary(
+            installedSources.map { ($0.sourceId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let defaultPinnedSources = AppSettings.browse.pinnedList.get()
 
+        var validPinnedIds: [String] = []
+        validPinnedIds.reserveCapacity(defaultPinnedSources.count)
         var pinnedSources: [SourceInfo] = []
+        pinnedSources.reserveCapacity(defaultPinnedSources.count)
+        var pinnedIdSet = Set<String>()
+        var didRemoveInvalidPinned = false
+
         for sourceId in defaultPinnedSources {
-            guard let source = installedSources.first(where: { $0.sourceId == sourceId }) else {
+            guard let source = installedById[sourceId] else {
                 // remove sourceId from userdefault stored pinned list in cases such as uninstall.
-                defaultPinnedSources = defaultPinnedSources.filter({ $0 != sourceId })
-                AppSettings.browse.pinnedList.set(defaultPinnedSources)
+                didRemoveInvalidPinned = true
                 continue
             }
 
+            validPinnedIds.append(sourceId)
             pinnedSources.append(source)
-            // remove source from the installed array.
-            if let index = self.installedSources.firstIndex(where: { $0.sourceId == sourceId }) {
-                self.installedSources.remove(at: index)
-            }
-            // remove source from the stored installed array.
-            if let index = self.storedInstalledSources?.firstIndex(where: { $0.sourceId == sourceId }) {
-                self.storedInstalledSources?.remove(at: index)
-            }
+            pinnedIdSet.insert(sourceId)
         }
+
+        if didRemoveInvalidPinned {
+            AppSettings.browse.pinnedList.set(validPinnedIds)
+        }
+
+        if !pinnedIdSet.isEmpty {
+            self.installedSources.removeAll { pinnedIdSet.contains($0.sourceId) }
+            self.storedInstalledSources?.removeAll { pinnedIdSet.contains($0.sourceId) }
+        }
+
         if storedPinnedSources != nil {
             storedPinnedSources = pinnedSources
             search(query: query)
@@ -96,12 +109,11 @@ class BrowseViewModel {
                     sourceById[source.id] = source
                 }
             }
-
-            unfilteredExternalSources = Array(sourceById.values)
-
-            updateExternalInfo(using: sourceById)
-            loadUpdates()
         }
+
+        unfilteredExternalSources = Array(sourceById.values)
+        updateExternalInfo(using: sourceById)
+        loadUpdates()
     }
 
     private func updateExternalInfo(using sourceById: [String: ExternalSourceInfo]) {
@@ -133,8 +145,19 @@ class BrowseViewModel {
         let installedSources = storedInstalledSources ?? installedSources
         let pinnedSources = storedPinnedSources ?? pinnedSources
 
+        var installedVersionById: [String: Int] = Dictionary(minimumCapacity: installedSources.count + pinnedSources.count)
+        for source in pinnedSources {
+            installedVersionById[source.sourceId] = source.version
+        }
+        for source in installedSources {
+            installedVersionById[source.sourceId] = source.version
+        }
+
         let updates = unfilteredExternalSources
             .compactMap { info -> SourceInfo? in
+                guard let installedVersion = installedVersionById[info.id], info.version > installedVersion else {
+                    return nil
+                }
                 // check version availability
                 if let minAppVersion = info.minAppVersion {
                     let minAppVersion = SemanticVersion(minAppVersion)
@@ -149,19 +172,7 @@ class BrowseViewModel {
                     }
                 }
 
-                if let installedSource = installedSources.first(where: { $0.sourceId == info.id }) {
-                    if info.version > installedSource.version {
-                        return info.toInfo()
-                    }
-                    return nil
-                }
-                if let pinnedSource = pinnedSources.first(where: { $0.sourceId == info.id }) {
-                    if info.version > pinnedSource.version {
-                        return info.toInfo()
-                    }
-                    return nil
-                }
-                return nil
+                return info.toInfo()
             }
             .sorted { lhs, rhs in
                 let languageOrder = SourceLanguage.compare(lhs.languages, rhs.languages)
@@ -181,7 +192,7 @@ class BrowseViewModel {
     // filter sources by search query
     func search(query: String?) {
         self.query = query
-        if let query = query?.lowercased(), !query.isEmpty {
+        if let query, !query.isEmpty {
             // store full source arrays
             if storedUpdatesSources == nil {
                 storedUpdatesSources = updatesSources
@@ -196,10 +207,13 @@ class BrowseViewModel {
                 return
             }
             func searchFilter(_ info: SourceInfo) -> Bool {
-                let fields: [String] = [info.name.lowercased()]
-                    + info.altNames.map({ $0.lowercased() })
-                    + info.urls.map({ $0.lowercased() })
-                return fields.contains { $0.contains(query) }
+                if info.name.range(of: query, options: .caseInsensitive) != nil {
+                    return true
+                }
+                if info.altNames.contains(where: { $0.range(of: query, options: .caseInsensitive) != nil }) {
+                    return true
+                }
+                return info.urls.contains(where: { $0.range(of: query, options: .caseInsensitive) != nil })
             }
             updatesSources = storedUpdatesSources.filter(searchFilter)
             pinnedSources = storedPinnedSources.filter(searchFilter)

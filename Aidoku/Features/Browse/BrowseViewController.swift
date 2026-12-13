@@ -96,7 +96,6 @@ class BrowseViewController: BaseTableViewController {
 
             Task {
                 await viewModel.loadExternalSources()
-                viewModel.loadUpdates()
                 updateDataSource()
             }
 
@@ -135,7 +134,6 @@ class BrowseViewController: BaseTableViewController {
             guard let self = self else { return }
             Task {
                 await self.viewModel.loadExternalSources()
-                self.viewModel.loadUpdates()
                 self.updateDataSource()
             }
         }
@@ -241,7 +239,6 @@ extension BrowseViewController {
     @objc func refreshSourceLists(_ refreshControl: UIRefreshControl? = nil) {
         Task {
             await viewModel.loadExternalSources(reload: true)
-            self.viewModel.loadUpdates()
             updateExternalSources()
             refreshControl?.endRefreshing()
         }
@@ -575,11 +572,15 @@ extension BrowseViewController {
             }
         } else {
             let previousItems = dataSource.snapshot().itemIdentifiers
+            let previousInfoByItem = Dictionary(
+                previousItems.map { ($0, $0.info) },
+                uniquingKeysWith: { first, _ in first }
+            )
             let changedItems = snapshot.itemIdentifiers.filter { item in
-                guard let previous = previousItems.first(where: { $0 == item }) else {
+                guard let previousInfo = previousInfoByItem[item] else {
                     return false
                 }
-                return previous.info != item.info
+                return previousInfo != item.info
             }
             snapshot.reconfigureItems(changedItems)
 

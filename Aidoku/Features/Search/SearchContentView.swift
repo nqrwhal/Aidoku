@@ -145,24 +145,16 @@ struct SearchContentView: View {
     var searchResults: some View {
         ForEach(viewModel.results) { searchResult in
             let source = searchResult.source
-            let result = searchResult.result
-            let id = {
-                var hasher = Hasher()
-                for entry in result.entries {
-                    hasher.combine(entry)
-                }
-                return hasher.finalize()
-            }()
-            if !result.entries.isEmpty {
+            if !searchResult.links.isEmpty {
                 Section {
                     HomeScrollerView(
                         source: source,
                         component: .init(
                             title: nil,
-                            value: .scroller(entries: result.entries.map { $0.intoLink() })
+                            value: .scroller(entries: searchResult.links)
                         )
                     )
-                    .id("\(source.key).\(id)") // fixes issue with incorrect entries showing
+                    .id("\(source.key).\(searchResult.entriesHash)") // fixes issue with incorrect entries showing
                     .environmentObject(path)
                     .listRowBackground(Color.clear)
                     .listRowInsets(.zero)

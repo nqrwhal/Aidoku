@@ -15,7 +15,9 @@ class SearchViewController: UIViewController {
 
     private var isSearchBarActive = false
     private var hasLoadedSources = false
+    private var skipSavingFilters = false
     private var cancellables = Set<AnyCancellable>()
+    private lazy var navigationCoordinator = NavigationCoordinator(rootViewController: self)
 
     private var sources: [AidokuRunner.Source] = [] {
         didSet {
@@ -25,24 +27,26 @@ class SearchViewController: UIViewController {
     }
     private var searchText: String = "" {
         didSet {
-            updateHostingControllers()
+            updateMainView()
         }
     }
     private var searchCommitToggle: Bool = false {
         didSet {
-            updateHostingControllers()
+            updateMainView()
         }
     }
     private var filters: [FilterValue] = [] {
         didSet {
             viewModel.filters = filters
             updateHostingControllers()
-            saveFilters()
+            if !skipSavingFilters {
+                saveFilters()
+            }
         }
     }
     private var sourceLanguages: [(title: String, value: String)] = [] {
         didSet {
-            updateHostingControllers()
+            updateHeaderView()
         }
     }
 
@@ -78,7 +82,7 @@ class SearchViewController: UIViewController {
             dismissKeyboard: {
                 self.searchController.searchBar.resignFirstResponder()
             },
-            path: NavigationCoordinator(rootViewController: self)
+            path: navigationCoordinator
         )
     }
     private var headerView: FilterHeaderView {
@@ -198,7 +202,11 @@ class SearchViewController: UIViewController {
         let filtersData = UserDefaults.standard.data(forKey: "Search.filters")
         if let filtersData {
             let enabledFilters = try? JSONDecoder().decode([FilterValue].self, from: filtersData)
-            filters = enabledFilters ?? []
+            if let enabledFilters, !enabledFilters.isEmpty {
+                skipSavingFilters = true
+                filters = enabledFilters
+                skipSavingFilters = false
+            }
         }
 
         Task {
@@ -252,9 +260,17 @@ class SearchViewController: UIViewController {
         }
     }
 
-    private func updateHostingControllers() {
+    private func updateMainView() {
         mainHostingController.rootView = mainView
+    }
+
+    private func updateHeaderView() {
         headerHostingController.rootView = headerView
+    }
+
+    private func updateHostingControllers() {
+        updateMainView()
+        updateHeaderView()
     }
 
     private func loadSources() async {
@@ -262,11 +278,12 @@ class SearchViewController: UIViewController {
         hasLoadedSources = true
 
         // ensure filters don't reference removed sources
-        filters = filters.compactMap {
+        guard !filters.isEmpty else { return }
+        let validSourceIds = Set(sources.map(\.key))
+        let updatedFilters: [FilterValue] = filters.compactMap {
             switch $0 {
                 case let .multiselect(id, included, excluded):
                     if id == "sources" {
-                        let validSourceIds = Set(sources.map { $0.key })
                         let filteredIncluded = included.filter { validSourceIds.contains($0) }
                         let filteredExcluded = excluded.filter { validSourceIds.contains($0) }
                         if filteredIncluded.isEmpty && filteredExcluded.isEmpty {
@@ -282,6 +299,9 @@ class SearchViewController: UIViewController {
                     break
             }
             return $0
+        }
+        if updatedFilters != filters {
+            filters = updatedFilters
         }
     }
 
@@ -303,11 +323,12 @@ class SearchViewController: UIViewController {
         }
 
         // ensure filters don't reference removed languages
-        filters = filters.compactMap {
+        guard !filters.isEmpty else { return }
+        let validLanguages = Set(sourceLanguages.map(\.value))
+        let updatedFilters: [FilterValue] = filters.compactMap {
             switch $0 {
                 case let .multiselect(id, included, excluded):
                     if id == "languages" {
-                        let validLanguages = Set(sourceLanguages.map { $0.value })
                         let filteredIncluded = included.filter { validLanguages.contains($0) }
                         let filteredExcluded = excluded.filter { validLanguages.contains($0) }
                         if filteredIncluded.isEmpty && filteredExcluded.isEmpty {
@@ -323,6 +344,9 @@ class SearchViewController: UIViewController {
                     break
             }
             return $0
+        }
+        if updatedFilters != filters {
+            filters = updatedFilters
         }
     }
 
