@@ -11,11 +11,16 @@ import Nuke
 import UIKit
 
 class MangaListCell: UICollectionViewCell {
+    private static let coverDownsampleWidth: CGFloat = 67
+
     private var identifier: MangaIdentifier?
     private var url: String?
+    private var loadedOriginalUrl: URL?
     private var imageTask: ImageTask?
+    private var loadTask: Task<Void, Never>?
 
     private var isEditing = false
+    private var isBadgeVisible = false
 
     var badgeNumber: Int {
         get { badgeView.badgeNumber }
@@ -91,7 +96,8 @@ class MangaListCell: UICollectionViewCell {
     private lazy var badgeView = DoubleBadgeView()
 
     private var coverLeadingConstraint: NSLayoutConstraint?
-    private var textTrailingConstraint: NSLayoutConstraint?
+    private var textTrailingToEdgeConstraint: NSLayoutConstraint?
+    private var textTrailingToBadgeConstraint: NSLayoutConstraint?
     private var badgeWidthConstraint: NSLayoutConstraint?
 
     override init(frame: CGRect) {
@@ -127,7 +133,8 @@ class MangaListCell: UICollectionViewCell {
         badgeView.translatesAutoresizingMaskIntoConstraints = false
 
         coverLeadingConstraint = coverImageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor)
-        textTrailingConstraint = titleStackView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
+        textTrailingToEdgeConstraint = titleStackView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
+        textTrailingToBadgeConstraint = titleStackView.trailingAnchor.constraint(lessThanOrEqualTo: badgeView.leadingAnchor, constant: -10)
         badgeWidthConstraint = badgeView.widthAnchor.constraint(equalToConstant: badgeView.intrinsicContentSize.width)
 
         NSLayoutConstraint.activate([
@@ -146,7 +153,7 @@ class MangaListCell: UICollectionViewCell {
             bookmarkImageView.widthAnchor.constraint(equalToConstant: 17),
             bookmarkImageView.heightAnchor.constraint(equalToConstant: 27),
 
-            textTrailingConstraint!,
+            textTrailingToEdgeConstraint!,
             titleStackView.leadingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: 12),
             titleStackView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
 
@@ -159,23 +166,28 @@ class MangaListCell: UICollectionViewCell {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        coverImageView.image = UIImage(named: "MangaPlaceholder")
+        loadTask?.cancel()
+        loadTask = nil
         imageTask?.cancel()
         imageTask = nil
+        url = nil
+        loadedOriginalUrl = nil
+        coverImageView.stopAnimatingGIF()
+        coverImageView.image = UIImage(named: "MangaPlaceholder")
         setBadgeVisible(false)
         alpha = 1
     }
 
     private func setBadgeVisible(_ visible: Bool) {
         badgeView.isHidden = !visible
+        guard isBadgeVisible != visible else { return }
+        isBadgeVisible = visible
         if visible {
-            textTrailingConstraint?.isActive = false
-            textTrailingConstraint = titleStackView.trailingAnchor.constraint(lessThanOrEqualTo: badgeView.leadingAnchor, constant: -10)
-            textTrailingConstraint?.isActive = true
+            textTrailingToEdgeConstraint?.isActive = false
+            textTrailingToBadgeConstraint?.isActive = true
         } else {
-            textTrailingConstraint?.isActive = false
-            textTrailingConstraint = titleStackView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
-            textTrailingConstraint?.isActive = true
+            textTrailingToBadgeConstraint?.isActive = false
+            textTrailingToEdgeConstraint?.isActive = true
         }
     }
 }
@@ -248,9 +260,7 @@ extension MangaListCell {
             tagScrollView.isHidden = true
         }
 
-        Task {
-            await loadImage(url: manga.cover.flatMap { URL(string: $0) })
-        }
+        startImageLoad(url: manga.cover.flatMap { URL(string: $0) })
     }
 
     func configure(with info: MangaInfo) {
@@ -259,15 +269,62 @@ extension MangaListCell {
         subtitleLabel.text = info.author
         subtitleLabel.isHidden = subtitleLabel.text?.isEmpty ?? true
 
-        Task {
-            await loadImage(url: info.coverUrl)
-        }
+        startImageLoad(url: info.coverUrl)
     }
 }
 
 extension MangaListCell {
+    private func startImageLoad(url: URL?) {
+        guard let url else { return }
+        if loadedOriginalUrl == url, coverImageView.image != nil, imageTask == nil {
+            return
+        }
+        loadTask?.cancel()
+        imageTask?.cancel()
+        imageTask = nil
+        loadedOriginalUrl = nil
+        coverImageView.stopAnimatingGIF()
+
+        let sourceKey = identifier?.sourceKey
+        let syncSource: AidokuRunner.Source? = sourceKey.flatMap { SourceStore.shared.source(for: $0) }
+        let needsAsyncSourceLookup = sourceKey != nil && syncSource == nil && !SourceStore.shared.hasLoaded
+
+        if !needsAsyncSourceLookup {
+            let fileUrl = url.toAidokuFileUrl()
+            let requestUrl = fileUrl ?? url
+            var processors: [ImageProcessing] = [DownsampleProcessor(width: Self.coverDownsampleWidth)]
+            if let syncSource, syncSource.features.processesCovers {
+                processors.append(CoverInterceptorProcessor(source: syncSource))
+            }
+            let plainRequest = ImageRequest(
+                urlRequest: URLRequest(url: requestUrl),
+                processors: processors,
+                userInfo: [.processesKey: syncSource?.features.processesCovers ?? false]
+            )
+            if let container = ImagePipeline.shared.cache[plainRequest] {
+                self.url = requestUrl.absoluteString
+                self.loadedOriginalUrl = url
+                self.coverImageView.image = container.image
+                if container.type == .gif, let data = container.data {
+                    self.coverImageView.animate(withGIFData: data)
+                }
+                return
+            }
+            if fileUrl != nil || url.isFileURL || syncSource == nil {
+                startPipelineLoad(request: plainRequest, originalUrl: url)
+                return
+            }
+        }
+
+        loadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.loadImage(url: url)
+        }
+    }
+
     private func loadImage(url: URL?) async {
         guard let url else { return }
+        guard !Task.isCancelled else { return }
 
         if let imageTask, imageTask.state == .running {
             return
@@ -276,25 +333,35 @@ extension MangaListCell {
         self.coverImageView.stopAnimatingGIF()
 
         let source: AidokuRunner.Source? = if let sourceKey = identifier?.sourceKey {
-            await SourceManager.shared.source(for: sourceKey)
+            if let cachedSource = SourceStore.shared.source(for: sourceKey) {
+                cachedSource
+            } else if !SourceStore.shared.hasLoaded {
+                await SourceManager.shared.source(for: sourceKey)
+            } else {
+                nil
+            }
         } else {
             nil
         }
+        guard !Task.isCancelled else { return }
 
         var urlRequest = URLRequest(url: url)
-        var cached = ImagePipeline.shared.cache.containsCachedImage(for: .init(urlRequest: urlRequest))
-
-        if !cached {
-            if let fileUrl = url.toAidokuFileUrl() {
-                urlRequest = URLRequest(url: fileUrl)
-            } else if let source {
+        let fileUrl = url.toAidokuFileUrl()
+        if let fileUrl {
+            urlRequest = URLRequest(url: fileUrl)
+        } else if let source {
+            let plainRequest = ImageRequest(urlRequest: urlRequest)
+            let hasDiskData = await Task.detached(priority: .userInitiated) {
+                ImagePipeline.shared.cache.containsData(for: plainRequest)
+            }.value
+            guard !Task.isCancelled else { return }
+            if !hasDiskData {
                 urlRequest = await source.getModifiedImageRequest(url: url, context: nil)
+                guard !Task.isCancelled else { return }
             }
         }
 
-        self.url = (urlRequest.url ?? url).absoluteString
-
-        var processors: [ImageProcessing] = [DownsampleProcessor(width: bounds.width)]
+        var processors: [ImageProcessing] = [DownsampleProcessor(width: Self.coverDownsampleWidth)]
         if let source, source.features.processesCovers {
             processors.append(CoverInterceptorProcessor(source: source))
         }
@@ -305,7 +372,21 @@ extension MangaListCell {
             userInfo: [.processesKey: source?.features.processesCovers ?? false]
         )
 
-        cached = cached || ImagePipeline.shared.cache.containsCachedImage(for: request)
+        if let container = ImagePipeline.shared.cache[request] {
+            self.url = (urlRequest.url ?? url).absoluteString
+            self.loadedOriginalUrl = url
+            self.coverImageView.image = container.image
+            if container.type == .gif, let data = container.data {
+                self.coverImageView.animate(withGIFData: data)
+            }
+            return
+        }
+
+        startPipelineLoad(request: request, originalUrl: url)
+    }
+
+    private func startPipelineLoad(request: ImageRequest, originalUrl: URL) {
+        self.url = (request.urlRequest?.url ?? request.url ?? originalUrl).absoluteString
 
         imageTask = ImagePipeline.shared.loadImage(with: request) { [weak self] result in
             guard let self else { return }
@@ -314,28 +395,29 @@ extension MangaListCell {
                     if response.request.imageID != self.url {
                         return
                     }
-                    Task { @MainActor in
-                        if cached {
+                    self.imageTask = nil
+                    self.loadedOriginalUrl = originalUrl
+                    if response.cacheType != nil {
+                        self.coverImageView.image = response.image
+                    } else {
+                        UIView.transition(
+                            with: self.coverImageView,
+                            duration: CATransaction.animationDuration(),
+                            options: .transitionCrossDissolve
+                        ) {
                             self.coverImageView.image = response.image
-                        } else {
-                            UIView.transition(
-                                with: self.coverImageView,
-                                duration: CATransaction.animationDuration(),
-                                options: .transitionCrossDissolve
-                            ) {
-                                self.coverImageView.image = response.image
-                            }
-                        }
-                        if response.container.type == .gif, let data = response.container.data {
-                            self.coverImageView.animate(withGIFData: data)
                         }
                     }
+                    if response.container.type == .gif, let data = response.container.data {
+                        self.coverImageView.animate(withGIFData: data)
+                    }
                 case .failure(let error):
-                    imageTask = nil
-                    guard let identifier else { return }
-                    Task { @MainActor [weak self] in
+                    self.imageTask = nil
+                    guard let identifier = self.identifier else { return }
+                    self.loadTask = Task { @MainActor [weak self] in
                         guard
                             let newUrl = await CoverRecovery.recover(from: error, identifier: identifier),
+                            !Task.isCancelled,
                             self?.identifier == identifier
                         else { return }
                         await self?.loadImage(url: newUrl)
@@ -346,13 +428,26 @@ extension MangaListCell {
 }
 
 private class TagScrollView: UIView {
+    private var labelViews: [TagLabelView] = []
+
     var tags: [String] = [] {
         didSet {
-            stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
-            for text in tags {
-                let labelView = TagLabelView(text: text)
-                labelView.isUserInteractionEnabled = false
-                stackView.addArrangedSubview(labelView)
+            guard oldValue != tags else { return }
+            for (index, text) in tags.enumerated() {
+                if index < labelViews.count {
+                    labelViews[index].text = text
+                    labelViews[index].isHidden = false
+                } else {
+                    let labelView = TagLabelView(text: text)
+                    labelView.isUserInteractionEnabled = false
+                    labelViews.append(labelView)
+                    stackView.addArrangedSubview(labelView)
+                }
+            }
+            if tags.count < labelViews.count {
+                for index in tags.count..<labelViews.count {
+                    labelViews[index].isHidden = true
+                }
             }
         }
     }
@@ -476,6 +571,11 @@ private class FadeView: UIView {
 }
 
 private class TagLabelView: UIView {
+    var text: String? {
+        get { label.text }
+        set { label.text = newValue }
+    }
+
     private lazy var label = {
         let label = UILabel()
         label.adjustsFontForContentSizeCategory = true

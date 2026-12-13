@@ -28,7 +28,7 @@ struct MangaCoverView: View {
             imageUrl: coverImage,
             width: width,
             height: height,
-            downsampleWidth: downsampleWidth,
+            downsampleWidth: downsampleWidth ?? width,
             contentMode: contentMode,
             placeholder: placeholder,
             animation: animation

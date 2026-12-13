@@ -21,9 +21,9 @@ struct SourceImageView: View {
     var placeholder = "MangaPlaceholder"
     var animation: Animation? = .default
 
-    @State private var imageRequest: ImageRequest?
+    @State private var asyncImageRequest: ImageRequest?
 
-    private var processors: [ImageProcessing] {
+    private func makeProcessors() -> [ImageProcessing] {
         var processors: [ImageProcessing] = []
         if let downsampleWidth {
             processors.append(DownsampleProcessor(width: downsampleWidth))
@@ -34,9 +34,32 @@ struct SourceImageView: View {
         return processors
     }
 
+    /// Resolves local files, source-less URLs, and RAM-cached images synchronously without an async render hop.
+    private func resolveSyncRequest() -> ImageRequest? {
+        let url = URL(string: imageUrl)
+        if let fileUrl = url?.toAidokuFileUrl() {
+            return ImageRequest(url: fileUrl, processors: makeProcessors())
+        }
+        guard let source, let url, !url.isFileURL else {
+            return ImageRequest(url: url, processors: makeProcessors())
+        }
+        let plainRequest = ImageRequest(
+            url: url,
+            processors: makeProcessors(),
+            userInfo: [.processesKey: source.features.processesCovers]
+        )
+        if ImagePipeline.shared.cache[plainRequest] != nil {
+            return plainRequest
+        }
+        return nil
+    }
+
     var body: some View {
+        let syncRequest = resolveSyncRequest()
+        let activeRequest = syncRequest ?? asyncImageRequest
+
         LazyImage(
-            request: imageRequest,
+            request: activeRequest,
             transaction: .init(animation: animation)
         ) { state in
             if state.imageContainer?.type == .gif, let data = state.imageContainer?.data {
@@ -60,33 +83,32 @@ struct SourceImageView: View {
                     .id(state.image != nil ? imageUrl : "placeholder") // ensures only opacity is animated
             }
         }
-        .processors(processors)
-        .onAppear {
-            guard imageRequest == nil else { return }
-            Task {
-                await loadImageRequest(url: imageUrl)
+        .task(id: imageUrl) {
+            if syncRequest != nil {
+                asyncImageRequest = nil
+                return
             }
-        }
-        .onChange(of: imageUrl) { newValue in
-            imageRequest = nil
-            Task {
-                await loadImageRequest(url: newValue)
-            }
+            asyncImageRequest = nil
+            await loadImageRequest(url: imageUrl)
         }
     }
 
     func loadImageRequest(url: String) async {
-        let url = URL(string: url)
-        if let fileUrl = url?.toAidokuFileUrl() {
-            imageRequest = ImageRequest(url: fileUrl)
+        let parsedUrl = URL(string: url)
+        let processors = makeProcessors()
+        if let fileUrl = parsedUrl?.toAidokuFileUrl() {
+            asyncImageRequest = ImageRequest(url: fileUrl, processors: processors)
             return
         }
-        guard let source, let url, !url.isFileURL else {
-            imageRequest = ImageRequest(url: url)
+        guard let source, let parsedUrl, !parsedUrl.isFileURL else {
+            asyncImageRequest = ImageRequest(url: parsedUrl, processors: processors)
             return
         }
-        imageRequest = ImageRequest(
-            urlRequest: await source.getModifiedImageRequest(url: url, context: nil),
+        let modified = await source.getModifiedImageRequest(url: parsedUrl, context: nil)
+        guard !Task.isCancelled else { return }
+        asyncImageRequest = ImageRequest(
+            urlRequest: modified,
+            processors: processors,
             userInfo: [.processesKey: source.features.processesCovers]
         )
     }

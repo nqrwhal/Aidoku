@@ -51,7 +51,9 @@ class MangaGridCell: UICollectionViewCell {
     private let highlightView = UIView()
 
     private var url: String?
+    private var loadedOriginalUrl: URL?
     private var imageTask: ImageTask?
+    private var loadTask: Task<Void, Never>?
     var isEditing = false
 
     // shadow shown when in selection mode
@@ -181,9 +183,14 @@ class MangaGridCell: UICollectionViewCell {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        imageView.image = UIImage(named: "MangaPlaceholder")
+        loadTask?.cancel()
+        loadTask = nil
         imageTask?.cancel()
         imageTask = nil
+        url = nil
+        loadedOriginalUrl = nil
+        imageView.stopAnimatingGIF()
+        imageView.image = UIImage(named: "MangaPlaceholder")
         highlightView.alpha = 0
     }
 }
@@ -236,8 +243,59 @@ extension MangaGridCell {
 }
 
 extension MangaGridCell {
-    func loadImage(url: URL?) async {
+    func startImageLoad(url: URL?) {
         guard let url else { return }
+        if loadedOriginalUrl == url, imageView.image != nil, imageTask == nil {
+            return
+        }
+        loadTask?.cancel()
+        imageTask?.cancel()
+        imageTask = nil
+        loadedOriginalUrl = nil
+        self.imageView.stopAnimatingGIF()
+
+        let sourceKey = identifier?.sourceKey
+        let syncSource: AidokuRunner.Source? = sourceKey.flatMap { SourceStore.shared.source(for: $0) }
+        let needsAsyncSourceLookup = sourceKey != nil && syncSource == nil && !SourceStore.shared.hasLoaded
+        let downsampleWidth = ceil(bounds.width)
+
+        if !needsAsyncSourceLookup {
+            let fileUrl = url.toAidokuFileUrl()
+            let requestUrl = fileUrl ?? url
+            var processors: [ImageProcessing] = [DownsampleProcessor(width: downsampleWidth)]
+            if let syncSource, syncSource.features.processesCovers {
+                processors.append(CoverInterceptorProcessor(source: syncSource))
+            }
+            let plainRequest = ImageRequest(
+                urlRequest: URLRequest(url: requestUrl),
+                processors: processors,
+                userInfo: [.processesKey: syncSource?.features.processesCovers ?? false]
+            )
+            // Fast path: synchronous RAM cache hit with zero Task allocation and zero disk I/O
+            if let container = ImagePipeline.shared.cache[plainRequest] {
+                self.url = requestUrl.absoluteString
+                self.loadedOriginalUrl = url
+                self.imageView.image = container.image
+                if container.type == .gif, let data = container.data {
+                    self.imageView.animate(withGIFData: data)
+                }
+                return
+            }
+            if fileUrl != nil || url.isFileURL || syncSource == nil {
+                startPipelineLoad(request: plainRequest, originalUrl: url)
+                return
+            }
+        }
+
+        loadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.loadImage(url: url, downsampleWidth: downsampleWidth)
+        }
+    }
+
+    func loadImage(url: URL?, downsampleWidth: CGFloat? = nil) async {
+        guard let url else { return }
+        guard !Task.isCancelled else { return }
 
         if let imageTask, imageTask.state == .running {
             return
@@ -246,25 +304,36 @@ extension MangaGridCell {
         self.imageView.stopAnimatingGIF()
 
         let source: AidokuRunner.Source? = if let sourceKey = identifier?.sourceKey {
-            await SourceManager.shared.source(for: sourceKey)
+            if let cachedSource = SourceStore.shared.source(for: sourceKey) {
+                cachedSource
+            } else if !SourceStore.shared.hasLoaded {
+                await SourceManager.shared.source(for: sourceKey)
+            } else {
+                nil
+            }
         } else {
             nil
         }
+        guard !Task.isCancelled else { return }
 
         var urlRequest = URLRequest(url: url)
-        var cached = ImagePipeline.shared.cache.containsCachedImage(for: .init(urlRequest: urlRequest))
-
-        if !cached {
-            if let fileUrl = url.toAidokuFileUrl() {
-                urlRequest = URLRequest(url: fileUrl)
-            } else if let source {
+        let fileUrl = url.toAidokuFileUrl()
+        if let fileUrl {
+            urlRequest = URLRequest(url: fileUrl)
+        } else if let source {
+            let plainRequest = ImageRequest(urlRequest: urlRequest)
+            let hasDiskData = await Task.detached(priority: .userInitiated) {
+                ImagePipeline.shared.cache.containsData(for: plainRequest)
+            }.value
+            guard !Task.isCancelled else { return }
+            if !hasDiskData {
                 urlRequest = await source.getModifiedImageRequest(url: url, context: nil)
+                guard !Task.isCancelled else { return }
             }
         }
 
-        self.url = (urlRequest.url ?? url).absoluteString
-
-        var processors: [ImageProcessing] = [DownsampleProcessor(width: bounds.width)]
+        let targetWidth = downsampleWidth ?? ceil(bounds.width)
+        var processors: [ImageProcessing] = [DownsampleProcessor(width: targetWidth)]
         if let source, source.features.processesCovers {
             processors.append(CoverInterceptorProcessor(source: source))
         }
@@ -275,7 +344,21 @@ extension MangaGridCell {
             userInfo: [.processesKey: source?.features.processesCovers ?? false]
         )
 
-        cached = cached || ImagePipeline.shared.cache.containsCachedImage(for: request)
+        if let container = ImagePipeline.shared.cache[request] {
+            self.url = (urlRequest.url ?? url).absoluteString
+            self.loadedOriginalUrl = url
+            self.imageView.image = container.image
+            if container.type == .gif, let data = container.data {
+                self.imageView.animate(withGIFData: data)
+            }
+            return
+        }
+
+        startPipelineLoad(request: request, originalUrl: url)
+    }
+
+    private func startPipelineLoad(request: ImageRequest, originalUrl: URL) {
+        self.url = (request.urlRequest?.url ?? request.url ?? originalUrl).absoluteString
 
         imageTask = ImagePipeline.shared.loadImage(with: request) { [weak self] result in
             guard let self else { return }
@@ -284,24 +367,25 @@ extension MangaGridCell {
                     if response.request.imageID != self.url {
                         return
                     }
-                    Task { @MainActor in
-                        if cached {
+                    self.imageTask = nil
+                    self.loadedOriginalUrl = originalUrl
+                    if response.cacheType != nil {
+                        self.imageView.image = response.image
+                    } else {
+                        UIView.transition(with: self.imageView, duration: 0.3, options: .transitionCrossDissolve) {
                             self.imageView.image = response.image
-                        } else {
-                            UIView.transition(with: self.imageView, duration: 0.3, options: .transitionCrossDissolve) {
-                                self.imageView.image = response.image
-                            }
-                        }
-                        if response.container.type == .gif, let data = response.container.data {
-                            self.imageView.animate(withGIFData: data)
                         }
                     }
+                    if response.container.type == .gif, let data = response.container.data {
+                        self.imageView.animate(withGIFData: data)
+                    }
                 case .failure(let error):
-                    imageTask = nil
-                    guard let identifier else { return }
-                    Task { @MainActor [weak self] in
+                    self.imageTask = nil
+                    guard let identifier = self.identifier else { return }
+                    self.loadTask = Task { @MainActor [weak self] in
                         guard
                             let newUrl = await CoverRecovery.recover(from: error, identifier: identifier),
+                            !Task.isCancelled,
                             self?.identifier == identifier
                         else { return }
                         await self?.loadImage(url: newUrl)

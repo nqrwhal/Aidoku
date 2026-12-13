@@ -170,7 +170,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             AppSettings.flags.isiCloudAvailable.register(isiCloudAvailable)
         }
 
-        DataLoader.sharedUrlCache.diskCapacity = 0
+        _ = DownsampleProcessor.displayScale
 
         let pipeline = ImagePipeline(delegate: self) {
             let dataLoader = CloudflareImageDataLoader()
@@ -183,6 +183,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             $0.dataLoader = dataLoader
             $0.dataCachePolicy = .storeOriginalData
             $0.isStoringPreviewsInMemoryCache = false
+            $0.isUsingPrepareForDisplay = true
+            $0.imageDecodingQueue.maxConcurrentOperationCount = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+            $0.imageProcessingQueue.maxConcurrentOperationCount = 3
         }
 
         ImagePipeline.shared = pipeline

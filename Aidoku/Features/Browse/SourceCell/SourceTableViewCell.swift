@@ -194,9 +194,7 @@ class SourceTableViewCell: UITableViewCell {
 
         // load icon
         if let iconUrl = info.iconUrl {
-            Task {
-                await loadIcon(url: iconUrl)
-            }
+            loadIcon(url: iconUrl)
         } else {
             switch info.sourceId {
                 case LocalSourceRunner.sourceKey:
@@ -213,28 +211,29 @@ class SourceTableViewCell: UITableViewCell {
         }
     }
 
-    private func loadIcon(url: URL) async {
+    private func loadIcon(url: URL) {
         let request = ImageRequest(
             url: url,
-            processors: [DownsampleProcessor(width: bounds.width)]
+            processors: [DownsampleProcessor(width: iconSize)]
         )
-        let wasCached = ImagePipeline.shared.cache.containsCachedImage(for: request)
+        if let container = ImagePipeline.shared.cache[request] {
+            iconView.image = container.image
+            return
+        }
 
         imageTask = ImagePipeline.shared.loadImage(with: request) { [weak self] result in
             guard let self else { return }
             switch result {
                 case .success(let response):
-                    Task { @MainActor in
-                        if wasCached {
+                    if response.cacheType != nil {
+                        self.iconView.image = response.image
+                    } else {
+                        UIView.transition(with: self.iconView, duration: 0.3, options: .transitionCrossDissolve) {
                             self.iconView.image = response.image
-                        } else {
-                            UIView.transition(with: self.iconView, duration: 0.3, options: .transitionCrossDissolve) {
-                                self.iconView.image = response.image
-                            }
                         }
                     }
                 case .failure:
-                    imageTask = nil
+                    self.imageTask = nil
             }
         }
     }
