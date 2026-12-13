@@ -91,14 +91,10 @@ extension AidokuRunner.Source {
                 forHTTPHeaderField: "User-Agent"
             )
         }
-        let cookies = HTTPCookie.requestHeaderFields(with: HTTPCookieStorage.shared.allCookies(for: url) ?? [])
-        if let storedCookie = cookies["Cookie"] {
-            var merged: [String: String] = [:]
-            for pair in storedCookie.split(separator: ";") {
-                let parts = pair.split(separator: "=", maxSplits: 1)
-                if parts.count == 2 {
-                    merged[parts[0].trimmingCharacters(in: .whitespaces)] = String(parts[1])
-                }
+        if let storedCookies = HTTPCookieStorage.shared.allCookies(for: url), !storedCookies.isEmpty {
+            var merged: [String: String] = Dictionary(minimumCapacity: storedCookies.count)
+            for cookie in storedCookies {
+                merged[cookie.name] = cookie.value
             }
             if let oldCookie = request.value(forHTTPHeaderField: "Cookie") {
                 for pair in oldCookie.split(separator: ";") {

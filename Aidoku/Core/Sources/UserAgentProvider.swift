@@ -10,14 +10,39 @@ import WebKit
 actor UserAgentProvider {
     static let shared = UserAgentProvider()
 
-    private var userAgent: String?
+    private final class CachedValue: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: String?
+
+        func get() -> String? {
+            lock.lock()
+            let current = value
+            lock.unlock()
+            return current
+        }
+
+        func set(_ newValue: String) {
+            lock.lock()
+            value = newValue
+            lock.unlock()
+        }
+    }
+
+    private let cache = CachedValue()
     private var loadTask: Task<String?, Never>?
 
     private init() {}
 
-    func getUserAgent() async -> String? {
-        if let userAgent {
-            return userAgent
+    nonisolated func getUserAgent() async -> String? {
+        if let cached = cache.get() {
+            return cached
+        }
+        return await loadUserAgent()
+    }
+
+    private func loadUserAgent() async -> String? {
+        if let cached = cache.get() {
+            return cached
         }
 
         if let loadTask {
@@ -42,7 +67,9 @@ actor UserAgentProvider {
 
         let userAgent = await task.value
 
-        self.userAgent = userAgent
+        if let userAgent {
+            cache.set(userAgent)
+        }
         loadTask = nil
 
         return userAgent

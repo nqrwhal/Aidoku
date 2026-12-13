@@ -47,26 +47,34 @@ enum TurnstileAutoclicker {
             return r.width > 4 && r.height > 4;
         }
 
-        function findTarget() {
-            var selectors = [
-                'input[type="checkbox"]',
-                '[class*="ctp-checkbox"]',
-                '[class*="checkbox-label"]'
-            ];
-            var roots = [document].concat(capturedShadowRoots);
-            for (var r = 0; r < roots.length; r++) {
-                for (var i = 0; i < selectors.length; i++) {
-                    var els = roots[r].querySelectorAll(selectors[i]);
-                    for (var j = 0; j < els.length; j++) {
-                        if (visible(els[j])) { return els[j]; }
-                        // Turnstile visually hides the actual input and
-                        // renders a styled label as the interactive control.
-                        if (els[j].tagName === "INPUT" && els[j].type === "checkbox") {
-                            var label = els[j].closest("label");
-                            if (label && visible(label)) { return label; }
-                        }
+        var selectors = [
+            'input[type="checkbox"]',
+            '[class*="ctp-checkbox"]',
+            '[class*="checkbox-label"]'
+        ];
+
+        function findInRoot(root) {
+            for (var i = 0; i < selectors.length; i++) {
+                var els = root.querySelectorAll(selectors[i]);
+                for (var j = 0; j < els.length; j++) {
+                    if (visible(els[j])) { return els[j]; }
+                    // Turnstile visually hides the actual input and
+                    // renders a styled label as the interactive control.
+                    if (els[j].tagName === "INPUT" && els[j].type === "checkbox") {
+                        var label = els[j].closest("label");
+                        if (label && visible(label)) { return label; }
                     }
                 }
+            }
+            return null;
+        }
+
+        function findTarget() {
+            var found = findInRoot(document);
+            if (found) { return found; }
+            for (var r = 0; r < capturedShadowRoots.length; r++) {
+                found = findInRoot(capturedShadowRoots[r]);
+                if (found) { return found; }
             }
             return null;
         }

@@ -44,11 +44,87 @@ actor CloudflareHandler: NSObject {
     private var currentSourceId: String?
     private var currentChallengeHost: String?
 
+    private final class HostStateCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cfHosts: Set<String>
+        private var refusedHosts: [String: Date]
+
+        init(cfHosts: Set<String>, refusedHosts: [String: Date]) {
+            self.cfHosts = cfHosts
+            self.refusedHosts = refusedHosts
+        }
+
+        func status(for host: String, ttl: TimeInterval) -> (isCFHost: Bool, isRefused: Bool, expiredRefused: Bool) {
+            lock.lock()
+            let isCFHost = cfHosts.contains(host)
+            let marked = refusedHosts[host]
+            var isRefused = false
+            var expiredRefused = false
+            if let marked {
+                if Date().timeIntervalSince(marked) < ttl {
+                    isRefused = true
+                } else {
+                    refusedHosts[host] = nil
+                    expiredRefused = true
+                }
+            }
+            lock.unlock()
+            return (isCFHost, isRefused, expiredRefused)
+        }
+
+        func insertCFHost(_ host: String) {
+            lock.lock()
+            cfHosts.insert(host)
+            lock.unlock()
+        }
+
+        func setRefusedHost(_ host: String, date: Date?) {
+            lock.lock()
+            refusedHosts[host] = date
+            lock.unlock()
+        }
+    }
+
     private var cfHosts: Set<String> = []
     private var urlSessionRefusedHosts: [String: Date] = [:]
+    private let hostState: HostStateCache
     private let urlSessionRefusedTTL: TimeInterval = 24 * 60 * 60
     private let cfHostsKey = "cloudflare.cfHosts"
     private let refusedHostsKey = "cloudflare.refusedHosts"
+
+    private static let challengeErrorTitleBytes = Data("challenge-error-title".utf8)
+    private static let challengeErrorTextBytes = Data("challenge-error-text".utf8)
+    private static let justAMomentBytes = Data("Just a moment".utf8)
+
+    private static let strippedFetchHeaders: Set<String> = [
+        "Cookie", "User-Agent", "Host", "Content-Length", "Accept-Encoding"
+    ]
+    private static let fetchJS = """
+    try {
+        const opts = { method: method, headers: headers, credentials: "include", redirect: "follow" };
+        if (bodyB64 !== null) {
+            opts.body = Uint8Array.from(atob(bodyB64), c => c.charCodeAt(0));
+        }
+        const res = await fetch(url, opts);
+        const buf = new Uint8Array(await res.arrayBuffer());
+        const chunk = 0x8000;
+        const chunks = [];
+        for (let i = 0; i < buf.length; i += chunk) {
+            chunks.push(String.fromCharCode.apply(null, buf.subarray(i, i + chunk)));
+        }
+        const responseHeaders = {};
+        res.headers.forEach((v, k) => { responseHeaders[k] = v; });
+        return { status: res.status, headers: responseHeaders, bodyB64: btoa(chunks.join("")) };
+    } catch (e) {
+        return { error: String(e && e.message || e) };
+    }
+    """
+
+    @MainActor private static let autoclickerUserScript = WKUserScript(
+        source: TurnstileAutoclicker.script,
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: false
+    )
 
     @MainActor private var activeWebView: WKWebView?
     @MainActor private var challengeProxy: Proxy?
@@ -75,20 +151,33 @@ actor CloudflareHandler: NSObject {
     }
 
     override init() {
-        cfHosts = Set(UserDefaults.standard.stringArray(forKey: cfHostsKey) ?? [])
+        let initialCFHosts = Set(UserDefaults.standard.stringArray(forKey: cfHostsKey) ?? [])
         let stored = UserDefaults.standard.dictionary(forKey: refusedHostsKey) as? [String: Double] ?? [:]
-        urlSessionRefusedHosts = stored.mapValues { Date(timeIntervalSince1970: $0) }
+        let initialRefusedHosts = stored.mapValues { Date(timeIntervalSince1970: $0) }
+        cfHosts = initialCFHosts
+        urlSessionRefusedHosts = initialRefusedHosts
+        hostState = HostStateCache(cfHosts: initialCFHosts, refusedHosts: initialRefusedHosts)
     }
 
     nonisolated func shouldHandle(response: HTTPURLResponse, data: Data) -> Bool {
-        if response.value(forHTTPHeaderField: "cf-mitigated")?.lowercased() == "challenge" {
+        if let mitigated = response.value(forHTTPHeaderField: "cf-mitigated"),
+           mitigated.caseInsensitiveCompare("challenge") == .orderedSame
+        {
             return true
         }
-        let server = response.value(forHTTPHeaderField: "Server")
-        if !["cloudflare", "cloudflare-nginx"].contains(server) {
+        guard blockedStatusCodes.contains(response.statusCode) else {
             return false
         }
-        if !blockedStatusCodes.contains(response.statusCode) {
+        let server = response.value(forHTTPHeaderField: "Server")
+        guard server == "cloudflare" || server == "cloudflare-nginx" else {
+            return false
+        }
+        // Fast raw-byte pre-scan avoids UTF-8 decode and SwiftSoup DOM parsing on non-challenge 403/429/503 responses.
+        guard
+            data.range(of: Self.challengeErrorTitleBytes) != nil
+                || data.range(of: Self.challengeErrorTextBytes) != nil
+                || data.range(of: Self.justAMomentBytes) != nil
+        else {
             return false
         }
         guard let html = String(data: data, encoding: .utf8) else { return false }
@@ -107,12 +196,24 @@ actor CloudflareHandler: NSObject {
         return false
     }
 
-    func perform(request: URLRequest, sourceId: String? = nil) async throws -> (Data, URLResponse) {
-        if let host = request.url?.host?.lowercased(), isURLSessionRefused(host) {
-            return try await handle(request: request, sourceId: sourceId)
+    nonisolated func perform(
+        request: URLRequest,
+        sourceId: String? = nil,
+        session: URLSession = .shared
+    ) async throws -> (Data, URLResponse) {
+        if let url = request.url, let host = url.host?.lowercased() {
+            let status = hostState.status(for: host, ttl: urlSessionRefusedTTL)
+            if status.expiredRefused {
+                await clearExpiredRefusedHost(host)
+            }
+            if status.isRefused {
+                return try await handle(request: request, sourceId: sourceId)
+            }
+            if status.isCFHost && !hasValidClearance(for: url) {
+                await ensureClearance(for: request, sourceId: sourceId)
+            }
         }
-        await ensureClearance(for: request, sourceId: sourceId)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         if
             let httpResponse = response as? HTTPURLResponse,
             shouldHandle(response: httpResponse, data: data)
@@ -120,6 +221,13 @@ actor CloudflareHandler: NSObject {
             return try await handle(request: request, sourceId: sourceId)
         }
         return (data, response)
+    }
+
+    private func clearExpiredRefusedHost(_ host: String) {
+        if let marked = urlSessionRefusedHosts[host], Date().timeIntervalSince(marked) >= urlSessionRefusedTTL {
+            urlSessionRefusedHosts[host] = nil
+            persistRefusedHosts()
+        }
     }
 
     func ensureClearance(for request: URLRequest, sourceId: String? = nil) async {
@@ -140,15 +248,13 @@ actor CloudflareHandler: NSObject {
         // A host that already rejected native requests with clearance must
         // not pay for a new challenge on every subsequent request.
         if isURLSessionRefused(host) && hasValidClearance(for: url) {
-            do {
-                let (data, response) = try await fetchViaWebView(request)
+            if let (data, response) = try? await fetchViaWebView(request) {
                 if let httpResponse = response as? HTTPURLResponse,
                    shouldHandle(response: httpResponse, data: data) {
-                    throw HandleError.solveFailed
+                    // Challenge returned; fall through to evict & re-solve once below.
+                } else {
+                    return (data, response)
                 }
-                return (data, response)
-            } catch {
-                await evictClearance(for: url, sourceId: sourceId)
             }
         }
 
@@ -236,14 +342,14 @@ actor CloudflareHandler: NSObject {
         currentChallengeHost = request.url?.host?.lowercased()
         LogManager.logger.log("[cloudflare] start \(currentChallengeHost ?? "unknown") silent=\(silent)")
 
-        guard await addWebView(for: request) else { throw HandleError.missingParentView }
-
         let loadRequest = if let url = request.url {
             await AidokuRunner.Source.modify(url: url, request: request)
         } else {
             request
         }
-        _ = await activeWebView?.load(loadRequest)
+        guard await addAndLoadWebView(for: request, loadRequest: loadRequest) else {
+            throw HandleError.missingParentView
+        }
 
         try await withCheckedThrowingContinuation { continuation in
             self.finishContinuation = continuation
@@ -257,29 +363,22 @@ actor CloudflareHandler: NSObject {
                     await self.finishChallenge(with: .failure(HandleError.timedOut))
                 }
             }
-            pollTask = Task { [weak self] in
-                var keepGoing = true
-                var tick = 0
-                while keepGoing, !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    tick += 1
-                    guard let self else { return }
-                    keepGoing = await self.pollTick(tick)
+            if !silent {
+                pollTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    await self.showPopupIfAutoclickerUnseen()
                 }
             }
         }
     }
 
-    private func pollTick(_ tick: Int) async -> Bool {
-        guard finishContinuation != nil else { return false }
-        if tick >= 20 {
-            if !isSilent, !autoclickerSeen, !autoclickFailed, let request = currentChallengeRequest {
-                LogManager.logger.log("[cloudflare] no autoclicker report; showing popup")
-                await showPopup(for: request)
-            }
-            return false
+    private func showPopupIfAutoclickerUnseen() async {
+        guard finishContinuation != nil else { return }
+        if !isSilent, !autoclickerSeen, !autoclickFailed, let request = currentChallengeRequest {
+            LogManager.logger.log("[cloudflare] no autoclicker report; showing popup")
+            await showPopup(for: request)
         }
-        return true
     }
 
     private func finishChallenge(with result: Result<Void, Error> = .success(())) async {
@@ -301,24 +400,21 @@ actor CloudflareHandler: NSObject {
         autoclickFailed = false
         autoclickerSeen = false
 
-        await withCheckedContinuation { cleanupContinuation in
-            Task { @MainActor in
-                if succeeded, let host, let webView = activeWebView {
-                    stashTransportWebView(webView, for: host)
-                } else {
-                    activeWebView?.configuration.userContentController
-                        .removeScriptMessageHandler(forName: autoclickerMessageName)
-                    activeWebView?.stopLoading()
-                    activeWebView?.removeFromSuperview()
-                }
-                activeWebView = nil
-                // Do not treat our own dismissal as the user canceling the
-                // next challenge waiting on this host.
-                popupController?.handler = nil
-                popupController?.dismiss(animated: true)
-                popupController = nil
-                cleanupContinuation.resume()
+        await MainActor.run {
+            if succeeded, let host, let webView = activeWebView {
+                stashTransportWebView(webView, for: host)
+            } else {
+                activeWebView?.configuration.userContentController
+                    .removeScriptMessageHandler(forName: autoclickerMessageName)
+                activeWebView?.stopLoading()
+                activeWebView?.removeFromSuperview()
             }
+            activeWebView = nil
+            // Do not treat our own dismissal as the user canceling the
+            // next challenge waiting on this host.
+            popupController?.handler = nil
+            popupController?.dismiss(animated: true)
+            popupController = nil
         }
         continuation.resume(with: result)
     }
@@ -353,20 +449,14 @@ actor CloudflareHandler: NSObject {
     }
 
     @MainActor
-    private func addWebView(for request: URLRequest) async -> Bool {
+    private func addAndLoadWebView(for request: URLRequest, loadRequest: URLRequest) -> Bool {
         guard let parentView else { return false }
         let userAgent = request.value(forHTTPHeaderField: "User-Agent")
         let config = WKWebViewConfiguration()
         if let userAgent, userAgent.contains("iPhone") || userAgent.contains("iPad") {
             config.defaultWebpagePreferences.preferredContentMode = .mobile
         }
-        config.userContentController.addUserScript(
-            WKUserScript(
-                source: TurnstileAutoclicker.script,
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: false
-            )
-        )
+        config.userContentController.addUserScript(Self.autoclickerUserScript)
         let proxy = Proxy(request: request, handler: self)
         config.userContentController.add(proxy, name: autoclickerMessageName)
 
@@ -379,26 +469,34 @@ actor CloudflareHandler: NSObject {
         pinOffScreen(webView, in: parentView)
         activeWebView = webView
         challengeProxy = proxy
+        _ = webView.load(loadRequest)
         return true
     }
 
     @MainActor
     private func stashTransportWebView(_ webView: WKWebView, for host: String) {
+        // Transport WebViews only execute fetchViaWebView; release the autoclicker handler & scripts.
+        let controller = webView.configuration.userContentController
+        controller.removeScriptMessageHandler(forName: autoclickerMessageName)
+        controller.removeAllUserScripts()
+
         guard let parentView else {
-            webView.configuration.userContentController
-                .removeScriptMessageHandler(forName: autoclickerMessageName)
             webView.stopLoading()
             webView.removeFromSuperview()
             return
         }
-        parentView.addSubview(webView)
-        pinOffScreen(webView, in: parentView)
+        if webView.superview !== parentView {
+            parentView.addSubview(webView)
+            pinOffScreen(webView, in: parentView)
+        }
         if let old = transportWebViews[host], old !== webView {
             removeTransportWebView(for: host)
         }
         transportWebViews[host] = webView
-        transportWebViewOrder.removeAll { $0 == host }
-        transportWebViewOrder.append(host)
+        if transportWebViewOrder.last != host {
+            transportWebViewOrder.removeAll { $0 == host }
+            transportWebViewOrder.append(host)
+        }
         while transportWebViewOrder.count > maxTransportWebViews {
             removeTransportWebView(for: transportWebViewOrder[0])
         }
@@ -416,14 +514,15 @@ actor CloudflareHandler: NSObject {
 
     @MainActor
     private func transportWebView(for host: String) -> WKWebView? {
-        if transportWebViews[host] != nil {
+        guard let webView = transportWebViews[host] else { return nil }
+        if transportWebViewOrder.last != host {
             transportWebViewOrder.removeAll { $0 == host }
             transportWebViewOrder.append(host)
         }
-        return transportWebViews[host]
+        return webView
     }
 
-    private func fetchViaWebView(_ request: URLRequest) async throws -> (Data, URLResponse) {
+    nonisolated private func fetchViaWebView(_ request: URLRequest) async throws -> (Data, URLResponse) {
         guard let url = request.url, let host = url.host?.lowercased() else {
             throw HandleError.invalidRequest
         }
@@ -431,33 +530,15 @@ actor CloudflareHandler: NSObject {
             throw HandleError.solveFailed
         }
         var headers: [String: String] = [:]
-        for (key, value) in request.allHTTPHeaderFields ?? [:] {
-            guard !["Cookie", "User-Agent", "Host", "Content-Length", "Accept-Encoding"].contains(key) else { continue }
-            headers[key] = value
+        if let allHeaders = request.allHTTPHeaderFields {
+            headers.reserveCapacity(allHeaders.count)
+            for (key, value) in allHeaders where !Self.strippedFetchHeaders.contains(key) {
+                headers[key] = value
+            }
         }
         let bodyB64 = request.httpBody?.base64EncodedString()
-        let js = """
-        try {
-            const opts = { method: method, headers: headers, credentials: "include", redirect: "follow" };
-            if (bodyB64 !== null) {
-                opts.body = Uint8Array.from(atob(bodyB64), c => c.charCodeAt(0));
-            }
-            const res = await fetch(url, opts);
-            const buf = new Uint8Array(await res.arrayBuffer());
-            let binary = "";
-            const chunk = 0x8000;
-            for (let i = 0; i < buf.length; i += chunk) {
-                binary += String.fromCharCode.apply(null, buf.subarray(i, i + chunk));
-            }
-            const responseHeaders = {};
-            res.headers.forEach((v, k) => { responseHeaders[k] = v; });
-            return { status: res.status, headers: responseHeaders, bodyB64: btoa(binary) };
-        } catch (e) {
-            return { error: String(e && e.message || e) };
-        }
-        """
         let raw = try await webView.callAsyncJavaScript(
-            js,
+            Self.fetchJS,
             arguments: [
                 "url": url.absoluteString,
                 "method": request.httpMethod ?? "GET",
@@ -487,9 +568,7 @@ actor CloudflareHandler: NSObject {
         guard let url = request.url else { return }
         // Cookies and old frames can keep navigating after a solve is
         // replaced. They must not finish the next host's challenge.
-        guard await isActiveWebView(webView) else { return }
-        let stillChallenged = await isChallengePage(webView)
-        guard !stillChallenged else { return }
+        guard await isActiveAndSolved(webView) else { return }
         await harvestCookies(for: url, sourceId: await currentSourceId)
         await finishChallenge()
     }
@@ -513,6 +592,12 @@ actor CloudflareHandler: NSObject {
         if !isSilent, let request = currentChallengeRequest {
             await showPopup(for: request)
         }
+    }
+
+    @MainActor
+    private func isActiveAndSolved(_ webView: WKWebView) async -> Bool {
+        guard activeWebView === webView else { return false }
+        return !(await isChallengePage(webView))
     }
 
     @MainActor
@@ -541,26 +626,51 @@ actor CloudflareHandler: NSObject {
     @MainActor
     private func harvestCookies(for url: URL, sourceId: String? = nil) async {
         guard let host = url.host?.lowercased() else { return }
-        let webViewCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-        for cookie in HTTPCookieStorage.shared.allCookies(for: url) ?? [] where cookie.name == "cf_clearance" {
+        let defaultStore = WKWebsiteDataStore.default().httpCookieStore
+        let webViewCookies: [HTTPCookie]
+        let sourceStore: WKHTTPCookieStore?
+        let sourceCookies: [HTTPCookie]
+        if #available(iOS 17.0, *), let sourceId {
+            let store = WKWebsiteDataStore.forSource(key: sourceId).httpCookieStore
+            sourceStore = store
+            async let defaultTask = defaultStore.allCookies()
+            async let sourceTask = store.allCookies()
+            (webViewCookies, sourceCookies) = await (defaultTask, sourceTask)
+        } else {
+            sourceStore = nil
+            webViewCookies = await defaultStore.allCookies()
+            sourceCookies = []
+        }
+
+        for cookie in HTTPCookieStorage.shared.cookies ?? []
+        where cookie.name == "cf_clearance" && HTTPCookieStorage.hostMatches(host, cookieDomain: cookie.domain) {
             HTTPCookieStorage.shared.deleteCookie(cookie)
         }
-        let matching = webViewCookies.filter { cookie in
-            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            return host == domain || host.hasSuffix("." + domain)
-        }
+        let matching = webViewCookies.filter { HTTPCookieStorage.hostMatches(host, cookieDomain: $0.domain) }
         HTTPCookieStorage.shared.setCookies(matching, for: url, mainDocumentURL: url)
-        if #available(iOS 17.0, *), let sourceId {
+        if let sourceStore, let sourceId {
             // Source-owned webviews no longer use the default cookie store.
             // Share the new clearance into that source's isolated store.
-            let sourceStore = WKWebsiteDataStore.forSource(key: sourceId).httpCookieStore
-            for cookie in await sourceStore.allCookies() where cookie.name == "cf_clearance" {
-                let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                guard host == domain || host.hasSuffix("." + domain) else { continue }
-                await sourceStore.deleteCookie(cookie)
+            let staleClearance = sourceCookies.filter {
+                $0.name == "cf_clearance" && HTTPCookieStorage.hostMatches(host, cookieDomain: $0.domain)
             }
-            for cookie in matching {
-                await sourceStore.setCookie(cookie)
+            if !staleClearance.isEmpty {
+                await withTaskGroup(of: Void.self) { group in
+                    for cookie in staleClearance {
+                        group.addTask { @MainActor in
+                            await sourceStore.deleteCookie(cookie)
+                        }
+                    }
+                }
+            }
+            if !matching.isEmpty {
+                await withTaskGroup(of: Void.self) { group in
+                    for cookie in matching {
+                        group.addTask { @MainActor in
+                            await sourceStore.setCookie(cookie)
+                        }
+                    }
+                }
             }
             LogManager.logger.log("[cloudflare] shared clearance with \(sourceId)'s own webview")
         }
@@ -597,11 +707,14 @@ actor CloudflareHandler: NSObject {
     private func markCFHost(_ host: String) {
         guard !cfHosts.contains(host) else { return }
         cfHosts.insert(host)
+        hostState.insertCFHost(host)
         UserDefaults.standard.set(Array(cfHosts), forKey: cfHostsKey)
     }
 
     private func markURLSessionRefused(_ host: String) {
-        urlSessionRefusedHosts[host] = Date()
+        let now = Date()
+        urlSessionRefusedHosts[host] = now
+        hostState.setRefusedHost(host, date: now)
         persistRefusedHosts()
     }
 
@@ -609,6 +722,7 @@ actor CloudflareHandler: NSObject {
         guard let marked = urlSessionRefusedHosts[host] else { return false }
         guard Date().timeIntervalSince(marked) < urlSessionRefusedTTL else {
             urlSessionRefusedHosts[host] = nil
+            hostState.setRefusedHost(host, date: nil)
             persistRefusedHosts()
             return false
         }
@@ -620,26 +734,48 @@ actor CloudflareHandler: NSObject {
     }
 
     nonisolated private func hasValidClearance(for url: URL) -> Bool {
-        let cookies = HTTPCookieStorage.shared.allCookies(for: url) ?? []
+        guard let host = url.host else { return false }
         let minimum = Date().addingTimeInterval(60)
-        return cookies.contains { $0.name == "cf_clearance" && ($0.expiresDate ?? .distantPast) > minimum }
+        for cookie in HTTPCookieStorage.shared.cookies ?? [] where cookie.name == "cf_clearance" {
+            if HTTPCookieStorage.hostMatches(host, cookieDomain: cookie.domain),
+               (cookie.expiresDate ?? .distantPast) > minimum
+            {
+                return true
+            }
+        }
+        return false
     }
 
     nonisolated private func evictClearance(for url: URL, sourceId: String? = nil) async {
-        for cookie in HTTPCookieStorage.shared.allCookies(for: url) ?? [] where cookie.name == "cf_clearance" {
+        guard let host = url.host?.lowercased() else { return }
+        for cookie in HTTPCookieStorage.shared.cookies ?? []
+        where cookie.name == "cf_clearance" && HTTPCookieStorage.hostMatches(host, cookieDomain: cookie.domain) {
             HTTPCookieStorage.shared.deleteCookie(cookie)
         }
-        guard let host = url.host?.lowercased() else { return }
+        await evictWebKitClearance(for: host, sourceId: sourceId)
+    }
+
+    @MainActor
+    private func evictWebKitClearance(for host: String, sourceId: String?) async {
         var stores = [WKWebsiteDataStore.default().httpCookieStore]
         if #available(iOS 17.0, *), let sourceId {
             stores.append(WKWebsiteDataStore.forSource(key: sourceId).httpCookieStore)
         }
-        for store in stores {
-            for cookie in await store.allCookies() {
-                guard cookie.name == "cf_clearance" else { continue }
-                let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                guard host == domain || host.hasSuffix("." + domain) else { continue }
-                await store.deleteCookie(cookie)
+        await withTaskGroup(of: Void.self) { group in
+            for store in stores {
+                group.addTask { @MainActor in
+                    let stale = (await store.allCookies()).filter {
+                        $0.name == "cf_clearance" && HTTPCookieStorage.hostMatches(host, cookieDomain: $0.domain)
+                    }
+                    guard !stale.isEmpty else { return }
+                    await withTaskGroup(of: Void.self) { deleteGroup in
+                        for cookie in stale {
+                            deleteGroup.addTask { @MainActor in
+                                await store.deleteCookie(cookie)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -681,11 +817,38 @@ extension CloudflareHandler {
 }
 
 extension HTTPCookieStorage {
+    static func hostMatches(_ host: String, cookieDomain: String) -> Bool {
+        var domain = cookieDomain[...]
+        while domain.first == "." { domain = domain.dropFirst() }
+        while domain.last == "." { domain = domain.dropLast() }
+        guard !domain.isEmpty else { return false }
+
+        let hostUTF8 = host.utf8
+        let domainUTF8 = domain.utf8
+        let hostCount = hostUTF8.count
+        let domainCount = domainUTF8.count
+        guard hostCount >= domainCount else { return false }
+
+        var hIdx = hostUTF8.index(hostUTF8.endIndex, offsetBy: -domainCount)
+        if hostCount > domainCount {
+            let prevIdx = hostUTF8.index(before: hIdx)
+            guard hostUTF8[prevIdx] == 0x2E else { return false }
+        }
+        var dIdx = domainUTF8.startIndex
+        while dIdx < domainUTF8.endIndex {
+            let hc = hostUTF8[hIdx]
+            let dc = domainUTF8[dIdx]
+            let hl = (hc >= 0x41 && hc <= 0x5A) ? hc + 32 : hc
+            let dl = (dc >= 0x41 && dc <= 0x5A) ? dc + 32 : dc
+            if hl != dl { return false }
+            hostUTF8.formIndex(after: &hIdx)
+            domainUTF8.formIndex(after: &dIdx)
+        }
+        return true
+    }
+
     func allCookies(for url: URL) -> [HTTPCookie]? {
         guard let host = url.host else { return nil }
-        return cookies?.filter { cookie in
-            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            return host == domain || host.hasSuffix("." + domain)
-        }
+        return cookies?.filter { Self.hostMatches(host, cookieDomain: $0.domain) }
     }
 }
