@@ -77,15 +77,19 @@ actor ModelManager {
             }
             try fm.moveItem(at: tempModelURL, to: fileURL)
         } else {
-            // stream single .mlmodel file directly to disk
+            // stream single .mlmodel file directly to disk and stage on the destination volume
+            let stagedURL = fileURL.appendingPathExtension("download-\(UUID().uuidString)")
             let (downloadedFileURL, _) = try await URLSession.shared.download(from: url)
             defer {
                 try? fm.removeItem(at: downloadedFileURL)
+                try? fm.removeItem(at: stagedURL)
             }
+            try fm.moveItem(at: downloadedFileURL, to: stagedURL)
             if fm.fileExists(atPath: fileURL.path) {
-                try fm.removeItem(at: fileURL)
+                _ = try fm.replaceItemAt(fileURL, withItemAt: stagedURL)
+            } else {
+                try fm.moveItem(at: stagedURL, to: fileURL)
             }
-            try fm.moveItem(at: downloadedFileURL, to: fileURL)
         }
 
         imageModelCache[fileName] = nil
