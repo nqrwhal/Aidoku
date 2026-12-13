@@ -691,9 +691,17 @@ extension LibraryViewModel {
             if sortMethod == .lastOpened {
                 let manga = pinnedManga.remove(at: pinnedIndex)
                 if pinType.needsUpdateOnContentOpen {
-                    self.manga.insert(manga, at: 0)
+                    if sortAscending {
+                        self.manga.append(manga)
+                    } else {
+                        self.manga.insert(manga, at: 0)
+                    }
                 } else {
-                    pinnedManga.insert(manga, at: 0)
+                    if sortAscending {
+                        pinnedManga.append(manga)
+                    } else {
+                        pinnedManga.insert(manga, at: 0)
+                    }
                 }
             } else {
                 await loadLibrary() // don't know where to put in manga array, just refresh
