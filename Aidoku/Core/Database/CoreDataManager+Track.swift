@@ -34,6 +34,22 @@ extension CoreDataManager {
         return (try? context.count(for: request)) ?? 0 > 0
     }
 
+    /// Returns the set of all manga identifiers that have at least one track item.
+    func getTrackedMangaIds(context: NSManagedObjectContext) -> Set<MangaIdentifier> {
+        let request = NSFetchRequest<NSDictionary>(entityName: "Track")
+        request.resultType = .dictionaryResultType
+        request.returnsDistinctResults = true
+        request.propertiesToFetch = ["sourceId", "mangaId"]
+        guard let rows = try? context.fetch(request) else { return [] }
+        var ids = Set<MangaIdentifier>(minimumCapacity: rows.count)
+        for row in rows {
+            if let sourceId = row["sourceId"] as? String, let mangaId = row["mangaId"] as? String {
+                ids.insert(MangaIdentifier(sourceKey: sourceId, mangaKey: mangaId))
+            }
+        }
+        return ids
+    }
+
     /// Checks if a track item for a specified tracker exists in the data store for a manga.
     func hasTrack(trackerId: String, mangaId: MangaIdentifier, context: NSManagedObjectContext) -> Bool {
         let request = TrackObject.fetchRequest()

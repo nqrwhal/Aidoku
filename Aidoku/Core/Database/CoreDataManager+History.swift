@@ -113,6 +113,22 @@ extension CoreDataManager {
         return (try? context.count(for: request)) ?? 0 > 0
     }
 
+    /// Returns the set of all manga identifiers that have at least one history entry.
+    func getStartedMangaIds(context: NSManagedObjectContext) -> Set<MangaIdentifier> {
+        let request = NSFetchRequest<NSDictionary>(entityName: "History")
+        request.resultType = .dictionaryResultType
+        request.returnsDistinctResults = true
+        request.propertiesToFetch = ["sourceId", "mangaId"]
+        guard let rows = try? context.fetch(request) else { return [] }
+        var ids = Set<MangaIdentifier>(minimumCapacity: rows.count)
+        for row in rows {
+            if let sourceId = row["sourceId"] as? String, let mangaId = row["mangaId"] as? String {
+                ids.insert(MangaIdentifier(sourceKey: sourceId, mangaKey: mangaId))
+            }
+        }
+        return ids
+    }
+
     /// Removes history for manga.
     func removeHistory(mangaId: MangaIdentifier, context: NSManagedObjectContext) {
         let history = getHistoryForManga(mangaId: mangaId, context: context)

@@ -242,6 +242,10 @@ extension LibraryViewModel {
             } else {
                 request.predicate = NSPredicate(format: "manga != nil")
             }
+            let hasCategoryFilter = filters.contains { $0.type == .category }
+            let hasTrackingFilter = filters.contains { $0.type == .tracking }
+            let hasStartedFilter = filters.contains { $0.type == .started }
+            request.relationshipKeyPathsForPrefetching = hasCategoryFilter ? ["manga", "categories"] : ["manga"]
             if sortMethod != .unreadChapters {
                 request.sortDescriptors = [
                     NSSortDescriptor(
@@ -256,7 +260,15 @@ extension LibraryViewModel {
 
             let actuallyEmpty = libraryObjects.isEmpty
 
-            var ids = Set<MangaIdentifier>()
+            let trackedMangaIds: Set<MangaIdentifier> = hasTrackingFilter
+                ? CoreDataManager.shared.getTrackedMangaIds(context: context)
+                : []
+            let startedMangaIds: Set<MangaIdentifier> = hasStartedFilter
+                ? CoreDataManager.shared.getStartedMangaIds(context: context)
+                : []
+
+            var ids = Set<MangaIdentifier>(minimumCapacity: libraryObjects.count)
+            manga.reserveCapacity(libraryObjects.count)
 
             main: for libraryObject in libraryObjects {
                 guard
@@ -267,7 +279,11 @@ extension LibraryViewModel {
                     continue
                 }
 
-                let categories = (libraryObject.categories?.allObjects as? [CategoryObject])?.map { $0.title } ?? []
+                let categories: Set<String> = if hasCategoryFilter, let objects = libraryObject.categories?.allObjects as? [CategoryObject] {
+                    Set(objects.map(\.title))
+                } else {
+                    []
+                }
 
                 let info = MangaInfo(
                     id: mangaObject.identifier,
@@ -290,15 +306,9 @@ extension LibraryViewModel {
                             // Apply these after the badge counts have loaded.
                             continue
                         case .tracking:
-                            condition = CoreDataManager.shared.hasTrack(
-                                mangaId: info.id,
-                                context: context
-                            )
+                            condition = trackedMangaIds.contains(info.id)
                         case .started:
-                            condition = CoreDataManager.shared.hasHistory(
-                                mangaId: info.id,
-                                context: context
-                            )
+                            condition = startedMangaIds.contains(info.id)
                         case .completed:
                             condition = mangaObject.status == AidokuRunner.PublishingStatus.completed.rawValue
                         case .source:
