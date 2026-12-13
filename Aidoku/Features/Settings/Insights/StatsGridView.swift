@@ -112,18 +112,31 @@ struct StatsGridView: View {
     var mainContent: some View {
         // monthly chart
         if #available(iOS 16.0, *) {
-            InsightPlatterView {
-                VStack(spacing: 4) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: -8) {
-                            let total = selectedChartTotal
-                            Text(total, format: .number.notation(.compactName))
-                                .contentTransition(.numericText())
-                                .font(.system(size: 64).weight(.bold))
-                                .minimumScaleFactor(0.5)
-                            Text(total == 1 ? chartSingularLabel ?? chartLabel : chartLabel)
-                                .font(.system(size: 17).weight(.semibold))
-                                .padding(.bottom, 5)
+            let defaultChartHeight = Self.chartHeight + (chartIsExpanded ? Self.chartExpansionHeight : 0)
+            GeometryReader { geo in
+                let totalSpacing = 2 * Self.spacing
+                let normalSquare = (geo.size.width - totalSpacing) / 3
+
+                let totalHeight = usingHorizontalLayout ? normalSquare : defaultChartHeight
+
+                InsightPlatterView {
+                    VStack(spacing: 4) {
+                        let currentChartData = selectedChartData
+                        HStack {
+                            VStack(alignment: .leading, spacing: -8) {
+                                let total = currentChartData.total
+                                Text(total, format: .number.notation(.compactName))
+                                    .contentTransition(.numericText())
+                                    .font(.system(size: 64).weight(.bold))
+                                    .minimumScaleFactor(0.5)
+                                Text(total == 1 ? chartSingularLabel ?? chartLabel : chartLabel)
+                                    .font(.system(size: 17).weight(.semibold))
+                                    .padding(.bottom, 5)
+                            }
+                            .frame(width: 120, alignment: .leading)
+
+                            YearlyMonthChartView(data: currentChartData)
+                                .padding(.vertical, 2)
                         }
                         .frame(width: 120, alignment: .leading)
 

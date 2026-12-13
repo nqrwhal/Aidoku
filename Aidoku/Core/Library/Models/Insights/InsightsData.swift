@@ -60,25 +60,7 @@ struct InsightsData {
 
     static func get() async -> InsightsData {
         await CoreDataManager.shared.container.performBackgroundTask { context in
-            let (currentStreak, longestStreak) = CoreDataManager.shared.getStreakLengths(context: context)
-            let basicStats = CoreDataManager.shared.getBasicStats(context: context)
-            let chartData = CoreDataManager.shared.getChapterYearlyReadingData(context: context)
-            let heatmapData = CoreDataManager.shared.getReadingHeatmapData(context: context)
-            return InsightsData(
-                currentStreak: currentStreak,
-                longestStreak: longestStreak,
-                heatmapData: heatmapData,
-                chartData: chartData,
-                pagesTotal: basicStats.pagesTotal,
-                pagesMonth: basicStats.pagesMonth,
-                pagesYear: basicStats.pagesYear,
-                seriesTotal: basicStats.seriesTotal,
-                seriesMonth: basicStats.seriesMonth,
-                seriesYear: basicStats.seriesYear,
-                hoursTotal: basicStats.hoursTotal,
-                hoursMonth: basicStats.hoursMonth,
-                hoursYear: basicStats.hoursYear
-            )
+            CoreDataManager.shared.getInsightsData(context: context)
         }
     }
 

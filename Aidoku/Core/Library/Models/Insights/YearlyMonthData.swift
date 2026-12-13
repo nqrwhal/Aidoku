@@ -54,17 +54,16 @@ struct MonthData: Codable, Sendable {
     }
 
     var maxValue: Int {
-        [
-            january, february, march, april, may, june,
-            july, august, september, october, november, december
-        ].max() ?? 0
+        max(
+            max(max(january, february), max(march, april)),
+            max(max(may, june), max(july, august)),
+            max(max(september, october), max(november, december))
+        )
     }
 
     var total: Int {
-        [
-            january, february, march, april, may, june,
-            july, august, september, october, november, december
-        ].reduce(0) { $0 + $1 }
+        january + february + march + april + may + june
+            + july + august + september + october + november + december
     }
 }
 

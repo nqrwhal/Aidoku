@@ -9,21 +9,20 @@ import Charts
 import SwiftUI
 
 extension Month: Identifiable {
+    private static let cjkLanguages: Set<String> = ["ja", "zh", "ko"]
+
     var id: Int { rawValue }
 
     var axisLabel: String {
+        let calendar = Calendar.current
         let locale = Locale.current
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        let monthSymbols = formatter.shortMonthSymbols ?? formatter.monthSymbols ?? []
-        let label = monthSymbols[rawValue - 1]
-
-        // use full label for cjk
-        if let languageCode = locale.languageCode, ["ja", "zh", "ko"].contains(languageCode) {
-            let fullMonthSymbols = formatter.monthSymbols ?? []
+        if let languageCode = locale.languageCode, Self.cjkLanguages.contains(languageCode) {
+            let fullMonthSymbols = calendar.monthSymbols
             return fullMonthSymbols[rawValue - 1]
         }
 
+        let monthSymbols = calendar.shortMonthSymbols
+        let label = monthSymbols[rawValue - 1]
         // otherwise use first letter
         return String(label.prefix(1))
     }
@@ -35,12 +34,16 @@ struct YearlyMonthChartView: View {
 
     private let maxY: Int
 
+    private static let monthValues = Array(1...12)
+    private static let cjkLanguages: Set<String> = ["ja", "zh", "ko"]
+
     init(data: MonthData) {
         self.data = data
         self.maxY = max(data.maxValue, 10) // at least 10
     }
 
     var body: some View {
+        let isCJK = Self.cjkLanguages.contains(Locale.current.languageCode ?? "")
         Chart {
             ForEach(Month.allCases) { month in
                 let value = data.value(for: month)
@@ -57,9 +60,7 @@ struct YearlyMonthChartView: View {
         .chartYScale(domain: 0...maxY) // ensure the negative values don't mess up the graph
         .chartXAxis {
             // show first letter for each month
-            AxisMarks(values: Array(1...12)) { value in
-                let locale = Locale.current
-                let isCJK = ["ja", "zh", "ko"].contains(locale.languageCode ?? "")
+            AxisMarks(values: Self.monthValues) { value in
                 if
                     let intValue = value.as(Int.self),
                     let month = Month(rawValue: intValue),

@@ -33,6 +33,7 @@ struct InsightsView: View {
 
                         if recapManager.hasAvailableSnapshot {
                             yearInReviewButton
+
                         }
                     }
                     .padding(.horizontal, horizontalPadding)

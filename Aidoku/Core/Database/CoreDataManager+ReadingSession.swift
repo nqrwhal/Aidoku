@@ -298,4 +298,208 @@ extension CoreDataManager {
             }
         )
     }
+
+    /// Compute all insights metrics (streaks, basic stats, yearly chapters, and heatmap) in a single table scan.
+    func getInsightsData(context: NSManagedObjectContext) -> InsightsData {
+        let fetchRequest = NSFetchRequest<NSDictionary>(entityName: "ReadingSession")
+        fetchRequest.resultType = .dictionaryResultType
+        fetchRequest.propertiesToFetch = [
+            "startDate",
+            "endDate",
+            "pagesRead",
+            "history.sourceId",
+            "history.mangaId",
+            "history.chapterId",
+            "history.total",
+            "history.completed"
+        ]
+
+        guard let results = try? context.fetch(fetchRequest) else {
+            return InsightsData()
+        }
+
+        let calendar = Calendar.current
+        let now = Date()
+        let todayStart = calendar.startOfDay(for: now)
+        let startOfTomorrow = calendar.date(byAdding: .day, value: 1, to: todayStart)!
+        let (totalHeatmapDays, heatmapStartDate) = HeatmapData.getDaysAndStartDate()
+
+        let nowComps = calendar.dateComponents([.year, .month], from: now)
+        let currentYear = nowComps.year ?? 0
+        let currentMonth = nowComps.month ?? 0
+
+        // Single-pass accumulators
+        var dayStartCache: [Int: Date] = [:]
+        var streakDaysSet = Set<Date>()
+
+        var pagesTotal = 0, pagesMonth = 0, pagesYear = 0
+        var durationTotal: Double = 0, durationMonth: Double = 0, durationYear: Double = 0
+        var seriesTotalSet = Set<MangaIdentifier>()
+        var seriesMonthSet = Set<MangaIdentifier>()
+        var seriesYearSet = Set<MangaIdentifier>()
+
+        struct ChapterMonthKey: Hashable {
+            let chapterId: ChapterIdentifier
+            let year: Int
+            let month: Int
+            let totalPageCount: Int?
+            let isCompleted: Bool
+        }
+        var chapterMonthSessions: [ChapterMonthKey: Int] = [:]
+        var dayToHistorySet: [Date: Set<ChapterIdentifier>] = [:]
+
+        for dict in results {
+            guard let endDate = dict["endDate"] as? Date else { continue }
+
+            let comps = calendar.dateComponents([.year, .month, .day], from: endDate)
+            guard let year = comps.year, let month = comps.month, let dayNum = comps.day else { continue }
+
+            let dayKey = year * 10000 + month * 100 + dayNum
+            let dayStart: Date
+            if let cached = dayStartCache[dayKey] {
+                dayStart = cached
+            } else {
+                let computed = calendar.startOfDay(for: endDate)
+                dayStartCache[dayKey] = computed
+                dayStart = computed
+            }
+
+            // Streaks include all sessions with an endDate, even if history is nil.
+            streakDaysSet.insert(dayStart)
+
+            guard
+                let sourceId = dict["history.sourceId"] as? String,
+                let mangaId = dict["history.mangaId"] as? String
+            else { continue }
+
+            let pagesRead = dict["pagesRead"] as? Int
+            if let pagesRead, let startDate = dict["startDate"] as? Date {
+                let duration = endDate.timeIntervalSince(startDate)
+                let seriesKey = MangaIdentifier(sourceKey: sourceId, mangaKey: mangaId)
+
+                pagesTotal += pagesRead
+                durationTotal += duration
+                seriesTotalSet.insert(seriesKey)
+
+                if year == currentYear {
+                    pagesYear += pagesRead
+                    durationYear += duration
+                    seriesYearSet.insert(seriesKey)
+
+                    if month == currentMonth {
+                        pagesMonth += pagesRead
+                        durationMonth += duration
+                        seriesMonthSet.insert(seriesKey)
+                    }
+                }
+            }
+
+            if let chapterId = dict["history.chapterId"] as? String {
+                let chapterIdentifier = ChapterIdentifier(
+                    sourceKey: sourceId,
+                    mangaKey: mangaId,
+                    chapterKey: chapterId
+                )
+
+                if let pagesRead {
+                    let key = ChapterMonthKey(
+                        chapterId: chapterIdentifier,
+                        year: year,
+                        month: month,
+                        totalPageCount: dict["history.total"] as? Int,
+                        isCompleted: dict["history.completed"] as? Bool ?? false
+                    )
+                    chapterMonthSessions[key, default: 0] += pagesRead
+                }
+
+                if endDate >= heatmapStartDate && endDate <= startOfTomorrow {
+                    dayToHistorySet[dayStart, default: []].insert(chapterIdentifier)
+                }
+            }
+        }
+
+        // Compute streaks
+        var currentStreak = 0
+        var longestStreak = 0
+        if streakDaysSet.count >= 2 {
+            let days = streakDaysSet.sorted()
+            var current = 1
+            var longest = 1
+            for i in 1..<days.count {
+                let diff = calendar.dateComponents([.day], from: days[i - 1], to: days[i]).day ?? 0
+                if diff == 1 {
+                    current += 1
+                    longest = max(longest, current)
+                } else {
+                    current = 1
+                }
+            }
+            let diff = calendar.dateComponents([.day], from: days.last!, to: todayStart).day ?? 0
+            let isCurrent = (diff == 0 || diff == 1) && longest >= 2
+            currentStreak = isCurrent ? current : 0
+            longestStreak = longest >= 2 ? longest : 0
+        }
+
+        // Compute yearly chapter counts
+        var yearlyMonthChapters: [Int: [Int: Int]] = [:]
+        for (key, totalPagesRead) in chapterMonthSessions {
+            let isRead: Bool
+            if let totalPageCount = key.totalPageCount {
+                isRead = totalPagesRead >= totalPageCount
+            } else {
+                isRead = key.isCompleted
+            }
+            if isRead {
+                yearlyMonthChapters[key.year, default: [:]][key.month, default: 0] += 1
+            }
+        }
+        let sortedYears = yearlyMonthChapters.keys.sorted()
+        var chartData: [YearlyMonthData] = []
+        chartData.reserveCapacity(sortedYears.count)
+        for year in sortedYears {
+            let months = yearlyMonthChapters[year]
+            chartData.append(.init(
+                year: year,
+                data: MonthData(
+                    january: months?[1] ?? 0,
+                    february: months?[2] ?? 0,
+                    march: months?[3] ?? 0,
+                    april: months?[4] ?? 0,
+                    may: months?[5] ?? 0,
+                    june: months?[6] ?? 0,
+                    july: months?[7] ?? 0,
+                    august: months?[8] ?? 0,
+                    september: months?[9] ?? 0,
+                    october: months?[10] ?? 0,
+                    november: months?[11] ?? 0,
+                    december: months?[12] ?? 0
+                )
+            ))
+        }
+
+        // Compute heatmap values
+        let heatmapData = HeatmapData(
+            startDate: heatmapStartDate,
+            values: (0..<totalHeatmapDays).map { offset in
+                let date = calendar.date(byAdding: .day, value: offset, to: heatmapStartDate)!
+                return dayToHistorySet[date]?.count ?? 0
+            }
+        )
+
+        return InsightsData(
+            currentStreak: currentStreak,
+            longestStreak: longestStreak,
+            heatmapData: heatmapData,
+            chartData: chartData,
+            pagesTotal: pagesTotal,
+            pagesMonth: pagesMonth,
+            pagesYear: pagesYear,
+            seriesTotal: seriesTotalSet.count,
+            seriesMonth: seriesMonthSet.count,
+            seriesYear: seriesYearSet.count,
+            hoursTotal: Int(durationTotal / 3600),
+            hoursMonth: Int(durationMonth / 3600),
+            hoursYear: Int(durationYear / 3600)
+        )
+    }
 }

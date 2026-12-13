@@ -7,8 +7,11 @@
 
 import SwiftUI
 
-struct HeatmapView: View {
+struct HeatmapView: View, Equatable {
     let data: HeatmapData
+    private let themeColor: Color
+
+    @Environment(\.colorScheme) private var colorScheme
 
     private let weekCount: Int
     private let colorForValue: (Int) -> Color
@@ -21,29 +24,34 @@ struct HeatmapView: View {
     private let headerSpacing: CGFloat = 4
     private let sidebarWidth: CGFloat = 32
 
+    private static let emptyCellColor = Color(uiColor: .init(dynamicProvider: { traitCollection in
+        if traitCollection.userInterfaceStyle == .dark {
+            .tertiarySystemGroupedBackground
+        } else {
+            .systemGray6
+        }
+    }))
+
+    static func == (lhs: HeatmapView, rhs: HeatmapView) -> Bool {
+        lhs.data == rhs.data && lhs.themeColor == rhs.themeColor
+    }
+
     init(data: HeatmapData, themeColor: Color? = nil) {
         self.data = data
+        let resolvedThemeColor = themeColor ?? .accentColor
+        self.themeColor = resolvedThemeColor
         self.weekCount = (data.values.count + 6) / 7 // round result up instead of truncating
 
         // do "quantile bucketing" to determine heatmap colors
-        let themeColor = themeColor ?? .accentColor
-        let noColor = Color(uiColor: .init(dynamicProvider: { traitCollection in
-            if traitCollection.userInterfaceStyle == .dark {
-                .tertiarySystemGroupedBackground
-            } else {
-                .systemGray6
-            }
-        }))
         self.colorForValue = Self.makeColorMapper(
             values: data.values,
-            themeColor: themeColor,
-            noColor: noColor
+            themeColor: resolvedThemeColor,
+            noColor: Self.emptyCellColor
         )
 
         var result: [(Int, String)] = []
         var lastMonth: Int?
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MMM"
+        let shortMonths = calendar.shortMonthSymbols
         for i in 0..<weekCount {
             let offset = i * 7
             let firstDay = calendar.date(byAdding: .day, value: offset, to: data.startDate)!
@@ -53,7 +61,8 @@ struct HeatmapView: View {
                 if !result.isEmpty && i == result[result.count - 1].0 + 1 {
                     result.removeLast()
                 }
-                result.append((i, formatter.string(from: firstDay)))
+                let label = (month >= 1 && month <= shortMonths.count) ? shortMonths[month - 1] : ""
+                result.append((i, label))
                 lastMonth = month
             }
         }
@@ -63,6 +72,8 @@ struct HeatmapView: View {
     var body: some View {
         ScrollViewReader { proxy in
             let height = 7 * (cellSize + cellSpacing) + headerHeight + headerSpacing * 2
+            let gridWidth = CGFloat(weekCount) * (cellSize + cellSpacing) - (weekCount > 0 ? cellSpacing : 0)
+            let gridHeight = 7 * (cellSize + cellSpacing) - cellSpacing
             ScrollView(.horizontal, showsIndicators: false) {
                 let topPadding = headerHeight + headerSpacing
                 let leadingPadding: CGFloat = sidebarWidth
@@ -89,32 +100,45 @@ struct HeatmapView: View {
                             .offset(x: leadingPadding + CGFloat(header.index) * (cellSize + cellSpacing))
                     }
 
-                    // heatmap cells
-                    HStack(alignment: .top, spacing: cellSpacing) {
-                        ForEach(0..<weekCount, id: \.self) { weekIndex in
-                            VStack(spacing: cellSpacing) {
-                                ForEach(0..<7, id: \.self) { dayIndex in
-                                    let offset = weekIndex * 7 + dayIndex
-                                    if data.values.indices.contains(offset) {
-                                        let value = data.values[offset]
-                                        let date = calendar.date(byAdding: .day, value: offset, to: data.startDate)!
-                                        Rectangle()
-                                            .fill(colorForValue(value))
-                                            .frame(width: cellSize, height: cellSize)
-                                            .cornerRadius(3)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 3)
-                                                    .stroke(Color.gray.opacity(0.1), lineWidth: 0.5)
-                                            )
-                                            .accessibilityLabel(Text("\(date): \(value)"))
-                                    }
-                                }
+                    // heatmap cells rendered in a single Canvas pass
+                    Canvas { context, _ in
+                        _ = colorScheme // ensure redraw on light/dark transition
+                        let stride = cellSize + cellSpacing
+                        let borderShading = GraphicsContext.Shading.color(Color.gray.opacity(0.1))
+                        let values = data.values
+                        let count = values.count
+                        for weekIndex in 0..<weekCount {
+                            let x = CGFloat(weekIndex) * stride
+                            let baseOffset = weekIndex * 7
+                            for dayIndex in 0..<7 {
+                                let offset = baseOffset + dayIndex
+                                guard offset < count else { break }
+                                let rect = CGRect(
+                                    x: x,
+                                    y: CGFloat(dayIndex) * stride,
+                                    width: cellSize,
+                                    height: cellSize
+                                )
+                                let path = Path(roundedRect: rect, cornerRadius: 3)
+                                context.fill(path, with: .color(colorForValue(values[offset])))
+                                context.stroke(path, with: borderShading, lineWidth: 0.5)
                             }
-                            .id(weekIndex == weekCount - 1 ? "lastWeek" : nil)
                         }
                     }
+                    .frame(width: max(0, gridWidth), height: gridHeight)
                     .padding(.top, topPadding)
                     .padding(.leading, leadingPadding)
+
+                    // trailing scroll anchor for ScrollViewReader
+                    if weekCount > 0 {
+                        Color.clear
+                            .frame(width: cellSize, height: gridHeight)
+                            .offset(
+                                x: leadingPadding + CGFloat(weekCount - 1) * (cellSize + cellSpacing),
+                                y: topPadding
+                            )
+                            .id("lastWeek")
+                    }
                 }
                 .frame(
                     width: leadingPadding + CGFloat(weekCount) * (cellSize + cellSpacing),
