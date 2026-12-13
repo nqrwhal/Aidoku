@@ -35,6 +35,8 @@ struct SourceImageView: View {
 
     @State private var resolvedRequest: ImageRequest?
     @State private var resolvedKey: RequestKey?
+    @State private var isDisappeared = false
+    @State private var appearanceGeneration = 0
 
     private var requestKey: RequestKey {
         RequestKey(
@@ -78,10 +80,11 @@ struct SourceImageView: View {
 
     var body: some View {
         let key = requestKey
-        let retainedRequest = resolvedKey == key ? resolvedRequest : nil
-        let syncRequest = retainedRequest == nil ? resolveSyncRequest() : nil
+        let isVisible = !isDisappeared && appearanceGeneration >= 0
+        let retainedRequest = isVisible && resolvedKey == key ? resolvedRequest : nil
+        let syncRequest = isVisible && retainedRequest == nil ? resolveSyncRequest() : nil
         let activeRequest = retainedRequest ?? syncRequest
-        let needsResolution = activeRequest == nil
+        let needsResolution = isVisible && activeRequest == nil
 
         LazyImage(
             request: activeRequest,
@@ -108,6 +111,17 @@ struct SourceImageView: View {
                     .id(state.image != nil ? imageUrl : "placeholder") // ensures only opacity is animated
             }
         }
+        .onAppear {
+            if isDisappeared {
+                isDisappeared = false
+                appearanceGeneration += 1
+            }
+        }
+        .onDisappear {
+            isDisappeared = true
+            resolvedRequest = nil
+            resolvedKey = nil
+        }
         .task(id: RequestTaskID(key: key, needsResolution: needsResolution)) {
             if resolvedKey != key {
                 resolvedRequest = nil
@@ -132,7 +146,7 @@ struct SourceImageView: View {
             return
         }
         let modified = await source.getModifiedImageRequest(url: parsedUrl, context: nil)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !isDisappeared else { return }
         resolvedRequest = ImageRequest(
             urlRequest: modified,
             processors: processors,
