@@ -57,6 +57,7 @@ struct MangaView: View {
     }
 
     var body: some View {
+        let showChapterLanguage = (UserDefaults.standard.array(forKey: "\(viewModel.manga.sourceKey).languages")?.count ?? 0) > 1
         let list = ScrollViewReader { proxy in
             List(selection: $selectedChapters) {
                 headerView
@@ -76,7 +77,7 @@ struct MangaView: View {
                 } else {
                     ForEach(viewModel.chapters.indices, id: \.self) { index in
                         let chapter = viewModel.chapters[index]
-                        viewForChapter(chapter, index: index)
+                        viewForChapter(chapter, index: index, showLanguage: showChapterLanguage)
                     }
 
                     // hide the separator if there are no chapters, or all the chapters are filtered and the other section is shown
@@ -101,7 +102,7 @@ struct MangaView: View {
 
                     ForEach(viewModel.otherDownloadedChapters.indices, id: \.self) { index in
                         let chapter = viewModel.otherDownloadedChapters[index]
-                        viewForChapter(chapter, index: index, secondSection: true)
+                        viewForChapter(chapter, index: index, secondSection: true, showLanguage: showChapterLanguage)
                     }
 
                     bottomSeparator
@@ -300,6 +301,8 @@ extension MangaView {
                 scanlatorFilter: $viewModel.chapterScanlatorFilter,
                 descriptionExpanded: $descriptionExpanded,
                 chapterTitleDisplayMode: $viewModel.chapterTitleDisplayMode,
+                availableLanguages: viewModel.availableLanguages,
+                availableScanlators: viewModel.availableScanlators,
                 hasOtherDownloads: !viewModel.otherDownloadedChapters.isEmpty,
                 transitionNamespace: transitionNamespace,
                 onTitlePressed: {
@@ -341,7 +344,12 @@ extension MangaView {
     }
 
     @ContentBuilder
-    func viewForChapter(_ chapter: AidokuRunner.Chapter, index: Int, secondSection: Bool = false) -> some View {
+    func viewForChapter(
+        _ chapter: AidokuRunner.Chapter,
+        index: Int,
+        secondSection: Bool = false,
+        showLanguage: Bool
+    ) -> some View {
         let last = if viewModel.chapterSortAscending {
             index == 0
         } else {
@@ -365,7 +373,8 @@ extension MangaView {
             downloadStatus: downloadStatus,
             downloadProgress: viewModel.downloadProgress[chapter.key],
             displayMode: viewModel.chapterTitleDisplayMode,
-            isEditing: editMode == .active
+            isEditing: editMode == .active,
+            showLanguage: showLanguage
         ) {
             if editMode == .inactive {
                 openChapter = chapter
@@ -830,6 +839,7 @@ private struct ChapterCellView<T: View>: View, Equatable {
     let downloadProgress: Float?
     let displayMode: ChapterTitleDisplayMode
     let isEditing: Bool
+    let showLanguage: Bool
 
     var onPressed: (() -> Void)?
     var contextMenu: (() -> T)?
@@ -848,7 +858,8 @@ private struct ChapterCellView<T: View>: View, Equatable {
                 page: page,
                 downloadStatus: downloadStatus,
                 downloadProgress: downloadProgress,
-                displayMode: displayMode
+                displayMode: displayMode,
+                showLanguage: showLanguage
             )
         }
         if isEditing {
@@ -876,6 +887,7 @@ private struct ChapterCellView<T: View>: View, Equatable {
             && lhs.downloadProgress == rhs.downloadProgress
             && lhs.displayMode == rhs.displayMode
             && lhs.isEditing == rhs.isEditing
+            && lhs.showLanguage == rhs.showLanguage
     }
 }
 

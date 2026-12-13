@@ -537,6 +537,88 @@ extension DownloadManager {
         return downloadedManga
     }
 
+    /// Single-pass directory scan returning download statuses for known chapters
+    /// plus any extra downloaded chapters not in `knownChapterKeys`, without
+    /// computing directory sizes or reading ComicInfo.xml for already-known chapters.
+    func getDownloadSummary(
+        for identifier: MangaIdentifier,
+        knownChapterKeys: [String]
+    ) -> (statuses: [String: DownloadStatus], extraDownloadedChapters: [AidokuRunner.Chapter]) {
+        let mangaDirectory = cache.directory(for: identifier)
+        let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .creationDateKey]
+        guard let allEntries = try? FileManager.default.contentsOfDirectory(
+            at: mangaDirectory,
+            includingPropertiesForKeys: Array(resourceKeys),
+            options: []
+        ) else {
+            return ([:], [])
+        }
+
+        var finishedDirNames = Set<String>()
+        var tmpStatusByDirName: [String: DownloadStatus] = [:]
+        var candidateExtraEntries: [(url: URL, dirName: String, failed: Bool, creationDate: Date?)] = []
+
+        for entry in allEntries {
+            let name = entry.lastPathComponent
+            let values = try? entry.resourceValues(forKeys: resourceKeys)
+            let isDir = values?.isDirectory == true
+            if name.hasPrefix(DownloadCache.tmpDirectoryPrefix) {
+                if isDir {
+                    let dirName = String(name.dropFirst(DownloadCache.tmpDirectoryPrefix.count))
+                    let isFailed = cache.hasFailureMarker(inTmpDirectory: entry)
+                    tmpStatusByDirName[dirName] = isFailed ? .failed : .queued
+                    if isFailed {
+                        candidateExtraEntries.append((entry, dirName, true, values?.creationDate))
+                    }
+                }
+            } else if !name.hasPrefix(".") && (isDir || entry.pathExtension == "cbz") {
+                let dirName = entry.pathExtension == "cbz"
+                    ? entry.deletingPathExtension().lastPathComponent
+                    : name
+                finishedDirNames.insert(dirName)
+                candidateExtraEntries.append((entry, dirName, false, values?.creationDate))
+            }
+        }
+
+        var statuses: [String: DownloadStatus] = [:]
+        var knownDirNames = Set<String>()
+        knownDirNames.reserveCapacity(knownChapterKeys.count)
+
+        for key in knownChapterKeys {
+            let dirName = key.directoryName
+            knownDirNames.insert(dirName)
+            if finishedDirNames.contains(dirName) {
+                statuses[key] = .finished
+            } else if let tmpStatus = tmpStatusByDirName[dirName] {
+                statuses[key] = tmpStatus
+            }
+        }
+
+        var extraChapters: [AidokuRunner.Chapter] = []
+        for entry in candidateExtraEntries {
+            guard !knownDirNames.contains(entry.dirName) && !knownDirNames.contains(entry.dirName.directoryName) else {
+                continue
+            }
+            let metadata = getComicInfo(in: entry.url)
+            let chapter = metadata?.toChapter() ?? AidokuRunner.Chapter(
+                key: entry.dirName,
+                title: metadata?.title,
+                chapterNumber: metadata?.number.flatMap { Float($0) },
+                volumeNumber: metadata?.volume.flatMap { Float($0) },
+                dateUploaded: entry.creationDate
+            )
+            extraChapters.append(chapter)
+            let chapterDirName = chapter.key.directoryName
+            if finishedDirNames.contains(chapterDirName) || finishedDirNames.contains(entry.dirName) {
+                statuses[chapter.key] = .finished
+            } else {
+                statuses[chapter.key] = entry.failed ? .failed : .queued
+            }
+        }
+
+        return (statuses, extraChapters)
+    }
+
     /// Get downloaded chapters for a specific manga
     func getDownloadedChapters(for identifier: MangaIdentifier) async -> [DownloadedChapterInfo] {
         let mangaDirectory = cache.directory(for: identifier)

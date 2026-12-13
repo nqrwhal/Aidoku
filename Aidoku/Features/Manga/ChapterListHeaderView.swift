@@ -28,6 +28,8 @@ struct ChapterListHeaderView: View {
     init(
         allChapters: [AidokuRunner.Chapter]? = nil,
         filteredChapters: [AidokuRunner.Chapter]? = nil,
+        availableLanguages: [String]? = nil,
+        availableScanlators: [String]? = nil,
         sortOption: Binding<ChapterSortOption>,
         sortAscending: Binding<Bool>,
         filters: Binding<[ChapterFilterOption]>,
@@ -46,22 +48,27 @@ struct ChapterListHeaderView: View {
         self.mangaId = mangaId
 
         if let allChapters, !allChapters.isEmpty {
-            var languages: Set<String> = []
-            var scanlators: Set<String> = []
-            for chapter in allChapters {
-                if let chapterScanlators = chapter.scanlators, !scanlators.isEmpty {
-                    for scanlator in chapterScanlators {
-                        scanlators.insert(scanlator)
+            if let availableLanguages, let availableScanlators {
+                self.languages = availableLanguages
+                self.scanlators = availableScanlators
+            } else {
+                var languages: Set<String> = []
+                var scanlators: Set<String> = []
+                for chapter in allChapters {
+                    if let chapterScanlators = chapter.scanlators, !scanlators.isEmpty {
+                        for scanlator in chapterScanlators {
+                            scanlators.insert(scanlator)
+                        }
+                    } else {
+                        scanlators.insert("")
                     }
-                } else {
-                    scanlators.insert("")
+                    if let lang = chapter.language {
+                        languages.insert(lang)
+                    }
                 }
-                if let lang = chapter.language {
-                    languages.insert(lang)
-                }
+                self.languages = languages.sorted()
+                self.scanlators = scanlators.sorted()
             }
-            self.languages = languages.sorted()
-            self.scanlators = scanlators.sorted()
             self.showMenu = true
         }
     }

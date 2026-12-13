@@ -17,6 +17,7 @@ struct ChapterTableCell: View {
     let downloadStatus: DownloadStatus
     var downloadProgress: Float?
     let displayMode: ChapterTitleDisplayMode
+    var showLanguage: Bool?
 
     var downloaded: Bool {
         downloadStatus == .finished
@@ -52,7 +53,7 @@ struct ChapterTableCell: View {
                     .foregroundStyle(locked || read ? .secondary : .primary)
                     .font(.system(size: 16))
                     .lineLimit(1)
-                if let subtitle = chapter.formattedSubtitle(page: page, sourceKey: sourceKey) {
+                if let subtitle = chapter.formattedSubtitle(page: page, sourceKey: sourceKey, showLanguage: showLanguage) {
                     Text(subtitle)
                         .foregroundStyle(.secondary)
                         .font(.system(size: 14))

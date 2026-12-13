@@ -36,6 +36,8 @@ struct MangaDetailsHeaderView: View {
 
     @Binding var chapterTitleDisplayMode: ChapterTitleDisplayMode
 
+    var availableLanguages: [String]?
+    var availableScanlators: [String]?
     var hasOtherDownloads: Bool
     var transitionNamespace: Namespace.ID
     var onTitlePressed: (() -> Void)?
@@ -74,6 +76,8 @@ struct MangaDetailsHeaderView: View {
         scanlatorFilter: Binding<[String]>,
         descriptionExpanded: Binding<Bool>,
         chapterTitleDisplayMode: Binding<ChapterTitleDisplayMode>,
+        availableLanguages: [String]? = nil,
+        availableScanlators: [String]? = nil,
         hasOtherDownloads: Bool,
         transitionNamespace: Namespace.ID,
         onTitlePressed: (() -> Void)? = nil,
@@ -98,15 +102,13 @@ struct MangaDetailsHeaderView: View {
         self._scanlatorFilter = scanlatorFilter
         self._descriptionExpanded = descriptionExpanded
         self._chapterTitleDisplayMode = chapterTitleDisplayMode
+        self.availableLanguages = availableLanguages
+        self.availableScanlators = availableScanlators
         self.hasOtherDownloads = hasOtherDownloads
         self.transitionNamespace = transitionNamespace
         self.onTitlePressed = onTitlePressed
         self.onTrackerButtonPressed = onTrackerButtonPressed
         self.onReadButtonPressed = onReadButtonPressed
-
-        self._isTracking = State(initialValue: TrackerManager.shared.isTracking(
-            mangaId: manga.wrappedValue.identifier
-        ))
     }
 
     var body: some View {
@@ -223,6 +225,8 @@ struct MangaDetailsHeaderView: View {
                 ChapterListHeaderView(
                     allChapters: manga.chapters,
                     filteredChapters: manga.chapters != nil ? chapters : (initialDataLoaded ? [] : nil),
+                    availableLanguages: availableLanguages,
+                    availableScanlators: availableScanlators,
                     sortOption: $chapterSortOption,
                     sortAscending: $chapterSortAscending,
                     filters: $filters,
@@ -264,11 +268,22 @@ struct MangaDetailsHeaderView: View {
             updateReadButtonText()
         }
         .onReceive(NotificationCenter.default.publisher(for: .updateTrackers)) { _ in
-            isTracking = TrackerManager.shared.isTracking(mangaId: manga.identifier)
+            let mangaId = manga.identifier
+            Task {
+                isTracking = await CoreDataManager.shared.container.performBackgroundTask { context in
+                    CoreDataManager.shared.hasTrack(mangaId: mangaId, context: context)
+                }
+            }
         }
         .task {
             updateReadButtonText()
-            hasAvailableTrackers = await TrackerManager.shared.hasAvailableTrackers(mangaId: manga.identifier)
+            let mangaId = manga.identifier
+            async let tracking = CoreDataManager.shared.container.performBackgroundTask { context in
+                CoreDataManager.shared.hasTrack(mangaId: mangaId, context: context)
+            }
+            async let available = TrackerManager.shared.hasAvailableTrackers(mangaId: mangaId)
+            isTracking = await tracking
+            hasAvailableTrackers = await available
         }
     }
 

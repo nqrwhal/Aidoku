@@ -40,9 +40,7 @@ extension String {
 //    }
 
     func date(format: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.dateFormat = format
-        return formatter.date(from: self)
+        DateFormatterCache.formatter(forFormat: format).date(from: self)
     }
 
     func fuzzyMatch(_ pattern: String) -> Bool? {

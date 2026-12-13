@@ -306,7 +306,7 @@ extension AidokuRunner.Chapter {
         }
     }
 
-    func formattedSubtitle(page: Int?, sourceKey: String) -> String? {
+    func formattedSubtitle(page: Int?, sourceKey: String, showLanguage: Bool? = nil) -> String? {
         var components: [String] = []
         // date
         if let dateUploaded {
@@ -321,12 +321,12 @@ extension AidokuRunner.Chapter {
             components.append(scanlators.joined(separator: ", "))
         }
         // language (if source has multiple enabled)
-        if
-            let language,
-            let languageCount = UserDefaults.standard.array(forKey: "\(sourceKey).languages")?.count,
-            languageCount > 1
-        {
-            components.append(language)
+        if let language {
+            let shouldShowLanguage = showLanguage
+                ?? ((UserDefaults.standard.array(forKey: "\(sourceKey).languages")?.count ?? 0) > 1)
+            if shouldShowLanguage {
+                components.append(language)
+            }
         }
         return components.isEmpty ? nil : components.joined(separator: " • ")
     }
@@ -341,7 +341,7 @@ extension AidokuRunner.Chapter {
             endOfDay
         }
         let difference = Calendar.autoupdatingCurrent.dateComponents(
-            Set([Calendar.Component.day]),
+            DateFormatterCache.dayComponents,
             from: date,
             to: endDate
         )
@@ -349,20 +349,13 @@ extension AidokuRunner.Chapter {
 
         if days <= 1 {
             // today or yesterday
-            let formatter = DateFormatter()
-            formatter.locale = Locale.autoupdatingCurrent
-            formatter.dateStyle = .medium
-            formatter.doesRelativeDateFormatting = true
-            return formatter.string(from: date)
+            return DateFormatterCache.relativeMediumFormatter.string(from: date)
         } else if days < 7 {
             // n days ago
-            let formatter = DateComponentsFormatter()
-            formatter.unitsStyle = .short
-            formatter.allowedUnits = .day
-            guard let timePhrase = formatter.string(from: difference) else { return "" }
+            guard let timePhrase = DateFormatterCache.shortDayComponentsFormatter.string(from: difference) else { return "" }
             return String(format: NSLocalizedString("%@_AGO"), timePhrase)
         } else {
-            return DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .none)
+            return DateFormatterCache.mediumDateFormatter.string(from: date)
         }
     }
 }

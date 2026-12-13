@@ -14,9 +14,15 @@ extension MangaView {
     class ViewModel: ObservableObject {
         @Published var source: AidokuRunner.Source?
 
-        @Published var manga: AidokuRunner.Manga
+        @Published var manga: AidokuRunner.Manga {
+            didSet {
+                updateChapterMetadata()
+            }
+        }
         @Published var chapters: [AidokuRunner.Chapter] = []
         @Published var otherDownloadedChapters: [AidokuRunner.Chapter] = []
+        private(set) var availableLanguages: [String] = []
+        private(set) var availableScanlators: [String] = []
 
         @Published var readingHistory: [String: (page: Int, date: Int)] = [:]
         @Published var downloadProgress: [String: Float] = [:] // chapterId: progress
@@ -54,6 +60,8 @@ extension MangaView {
 
         private var fetchedDetails = false
         private var markedOpened = false
+        private var isLoadingFilters = false
+        private var hasLoadedDownloadStatus = false
         private var cancellables = Set<AnyCancellable>()
 
         init(source: AidokuRunner.Source?, manga: AidokuRunner.Manga) {
@@ -63,7 +71,32 @@ extension MangaView {
             let key = "Manga.chapterDisplayMode.\(manga.identifier)"
             self.chapterTitleDisplayMode = .init(rawValue: UserDefaults.standard.integer(forKey: key)) ?? .default
 
+            updateChapterMetadata()
             registerNotifications()
+        }
+
+        private func updateChapterMetadata() {
+            guard let allChapters = manga.chapters, !allChapters.isEmpty else {
+                availableLanguages = []
+                availableScanlators = []
+                return
+            }
+            var languages = Set<String>()
+            var scanlators = Set<String>()
+            for chapter in allChapters {
+                if let chapterScanlators = chapter.scanlators, !scanlators.isEmpty {
+                    for scanlator in chapterScanlators {
+                        scanlators.insert(scanlator)
+                    }
+                } else {
+                    scanlators.insert("")
+                }
+                if let lang = chapter.language {
+                    languages.insert(lang)
+                }
+            }
+            availableLanguages = languages.sorted()
+            availableScanlators = scanlators.sorted()
         }
     }
 }
@@ -289,8 +322,11 @@ extension MangaView.ViewModel {
                     else {
                         return
                     }
-                    self.downloadStatus[download.chapterIdentifier.chapterKey] = .downloading
-                    self.downloadProgress[download.chapterIdentifier.chapterKey] = Float(download.progress) / Float(download.total)
+                    let key = download.chapterIdentifier.chapterKey
+                    if self.downloadStatus[key] != .downloading {
+                        self.downloadStatus[key] = .downloading
+                    }
+                    self.downloadProgress[key] = Float(download.progress) / Float(download.total)
                 }
             }
             .store(in: &cancellables)
@@ -378,11 +414,13 @@ extension MangaView.ViewModel {
         }
 
         let filters = CoreDataManager.shared.getMangaChapterFilters(mangaId: manga.identifier, context: context)
+        isLoadingFilters = true
         chapterSortOption = .init(flags: filters.flags)
         chapterSortAscending = filters.flags & ChapterFlagMask.sortAscending != 0
         chapterFilters = ChapterFilterOption.parseOptions(flags: filters.flags)
         chapterLangFilter = filters.language
         chapterScanlatorFilter = filters.scanlators ?? []
+        isLoadingFilters = false
 
         await loadBookmarked()
         await loadHistory()
@@ -441,42 +479,55 @@ extension MangaView.ViewModel {
             }
             await source.partialMangaPublisher?.removeSink()
         }
-        await fetchDownloadedChapters()
-        await loadDownloadStatus()
+        await loadDownloadSummary()
+        if chapterFilters.contains(where: { $0.type == .downloaded }) {
+            chapters = filteredChapters()
+        }
         updateReadButton()
         initialDataLoaded = true
     }
 
     func fetchDownloadedChapters() async {
-        let downloadedChapters = await DownloadManager.shared.getDownloadedChapters(for: manga.identifier)
-            .filter { chapter in
-                !(manga.chapters ?? chapters).contains(where: { $0.key.directoryName == chapter.chapterId.directoryName })
-            }
-            .map { $0.toChapter() }
-            .sorted { (lhs: AidokuRunner.Chapter, rhs: AidokuRunner.Chapter) in
-                // Primary sort: by chapter number if both have it
-                if let lhsChapter = lhs.chapterNumber, let rhsChapter = rhs.chapterNumber {
-                    if lhsChapter != rhsChapter {
-                        return lhsChapter > rhsChapter
-                    }
-                    // If chapter numbers are equal, sort by volume number
-                    if let lhsVolume = lhs.volumeNumber, let rhsVolume = rhs.volumeNumber {
-                        return lhsVolume > rhsVolume
-                    }
-                }
+        await loadDownloadSummary()
+    }
 
-                // Secondary sort: by volume number if only one has chapter number
+    private func loadDownloadSummary() async {
+        let knownKeys = (manga.chapters ?? chapters).map(\.key)
+        let summary = await DownloadManager.shared.getDownloadSummary(
+            for: manga.identifier,
+            knownChapterKeys: knownKeys
+        )
+        let sortedExtra = summary.extraDownloadedChapters.sorted { (lhs: AidokuRunner.Chapter, rhs: AidokuRunner.Chapter) in
+            // Primary sort: by chapter number if both have it
+            if let lhsChapter = lhs.chapterNumber, let rhsChapter = rhs.chapterNumber {
+                if lhsChapter != rhsChapter {
+                    return lhsChapter > rhsChapter
+                }
+                // If chapter numbers are equal, sort by volume number
                 if let lhsVolume = lhs.volumeNumber, let rhsVolume = rhs.volumeNumber {
                     return lhsVolume > rhsVolume
                 }
-
-                // Final fallback: alphabetical comparison of display titles
-                let lhsTitle = lhs.title?.lowercased() ?? ""
-                let rhsTitle = rhs.title?.lowercased() ?? ""
-                return lhsTitle.localizedStandardCompare(rhsTitle) == .orderedDescending
             }
-        withAnimation {
-            otherDownloadedChapters = downloadedChapters
+
+            // Secondary sort: by volume number if only one has chapter number
+            if let lhsVolume = lhs.volumeNumber, let rhsVolume = rhs.volumeNumber {
+                return lhsVolume > rhsVolume
+            }
+
+            // Final fallback: alphabetical comparison of display titles
+            let lhsTitle = lhs.title?.lowercased() ?? ""
+            let rhsTitle = rhs.title?.lowercased() ?? ""
+            return lhsTitle.localizedStandardCompare(rhsTitle) == .orderedDescending
+        }
+
+        hasLoadedDownloadStatus = true
+        if downloadStatus != summary.statuses {
+            downloadStatus = summary.statuses
+        }
+        if otherDownloadedChapters != sortedExtra {
+            withAnimation {
+                otherDownloadedChapters = sortedExtra
+            }
         }
     }
 
@@ -619,14 +670,6 @@ extension MangaView.ViewModel {
         updateReadButton()
     }
 
-    private func loadDownloadStatus() async {
-        for chapter in (manga.chapters ?? chapters) + otherDownloadedChapters {
-            downloadStatus[chapter.key] = DownloadManager.shared.getDownloadStatus(
-                for: .init(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: chapter.key)
-            )
-        }
-    }
-
     private func loadBookmarked() async {
         let mangaId = manga.identifier
         let inLibrary = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
@@ -734,6 +777,7 @@ extension MangaView.ViewModel {
     }
 
     private func refilterChapters() {
+        guard !isLoadingFilters else { return }
         withAnimation {
             chapters = filteredChapters()
         }
@@ -801,51 +845,68 @@ extension MangaView.ViewModel {
     }
 
     private func filteredChapters() -> [AidokuRunner.Chapter] {
-        var chapters = sortedChapters()
-
-        // filter by language and scanlators
-        if chapterLangFilter != nil || !chapterScanlatorFilter.isEmpty {
-            chapters = chapters.filter { chapter in
-                let cond1 = if let chapterLangFilter {
-                    chapter.language == chapterLangFilter
-                } else {
-                    true
-                }
-                let cond2 = if !chapterScanlatorFilter.isEmpty  {
-                    if let chapterScanlators = chapter.scanlators, !chapterScanlators.isEmpty {
-                        chapterScanlatorFilter.contains(where: chapterScanlators.contains)
-                    } else {
-                        chapterScanlatorFilter.contains("")
-                    }
-                } else {
-                    true
-                }
-                return cond1 && cond2
-            }
+        let chapters = sortedChapters()
+        guard chapterLangFilter != nil || !chapterScanlatorFilter.isEmpty || !chapterFilters.isEmpty else {
+            return chapters
         }
+
+        let scanlatorSet = Set(chapterScanlatorFilter)
+        let includeEmptyScanlator = scanlatorSet.contains("")
+        var downloadedFilterExclude: Bool?
+        var unreadFilterExclude: Bool?
+        var lockedFilterExclude: Bool?
 
         for filter in chapterFilters {
             switch filter.type {
-                case .downloaded:
-                    chapters = chapters.filter {
-                        let downloaded = !DownloadManager.shared.isChapterDownloaded(
-                            chapter: .init(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: $0.key)
-                        )
-                        return filter.exclude ? downloaded : !downloaded
-                    }
-                case .unread:
-                    chapters = chapters.filter {
-                        let isCompleted = self.readingHistory[$0.id]?.0 == -1
-                        return filter.exclude ? isCompleted : !isCompleted
-                    }
-                case .locked:
-                    chapters = chapters.filter {
-                        filter.exclude ? !$0.locked : $0.locked
-                    }
+                case .downloaded: downloadedFilterExclude = filter.exclude
+                case .unread: unreadFilterExclude = filter.exclude
+                case .locked: lockedFilterExclude = filter.exclude
             }
         }
 
-        return chapters
+        let useCachedDownloadStatus = hasLoadedDownloadStatus
+        let sourceKey = manga.sourceKey
+        let mangaKey = manga.key
+
+        return chapters.filter { chapter in
+            if let chapterLangFilter, chapter.language != chapterLangFilter {
+                return false
+            }
+            if !scanlatorSet.isEmpty {
+                if let chapterScanlators = chapter.scanlators, !chapterScanlators.isEmpty {
+                    if !chapterScanlators.contains(where: { scanlatorSet.contains($0) }) {
+                        return false
+                    }
+                } else if !includeEmptyScanlator {
+                    return false
+                }
+            }
+            if let exclude = downloadedFilterExclude {
+                let isDownloaded: Bool
+                if useCachedDownloadStatus {
+                    isDownloaded = downloadStatus[chapter.key] == .finished
+                } else {
+                    isDownloaded = DownloadManager.shared.isChapterDownloaded(
+                        chapter: .init(sourceKey: sourceKey, mangaKey: mangaKey, chapterKey: chapter.key)
+                    )
+                }
+                if exclude ? isDownloaded : !isDownloaded {
+                    return false
+                }
+            }
+            if let exclude = unreadFilterExclude {
+                let isCompleted = readingHistory[chapter.id]?.0 == -1
+                if exclude ? !isCompleted : isCompleted {
+                    return false
+                }
+            }
+            if let exclude = lockedFilterExclude {
+                if exclude ? chapter.locked : !chapter.locked {
+                    return false
+                }
+            }
+            return true
+        }
     }
 
     enum ChapterResult: Equatable {
