@@ -76,7 +76,7 @@ extension UIView {
 
         let subclassName = originalName + Self.noClipSubclassSuffix
         let subclass: AnyClass
-        if let existingClass = objc_getClass(subclassName) as? AnyClass {
+        if let existingClass = objc_getClass(subclassName) {
             subclass = existingClass
         } else {
             guard let allocated = objc_allocateClassPair(originalClass, subclassName, 0) else { return }

@@ -274,7 +274,7 @@ class ReaderPageViewController: BaseObservingViewController {
         pageBackgroundTask = Task.detached(priority: .userInitiated) { [weak self] in
             let spec = PageBackground.chooseSpec(for: image, isLandscape: isLandscape)
             guard !Task.isCancelled else { return }
-            await MainActor.run {
+            await MainActor.run { [weak self] in
                 guard let self, self.page == expectedPage, !self.isInDoublePageController else { return }
                 let background = spec.makeBackground()
                 self.pageBackground = background

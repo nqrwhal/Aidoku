@@ -384,8 +384,12 @@ actor CloudflareHandler: NSObject {
     private func finishChallenge(with result: Result<Void, Error> = .success(())) async {
         guard let continuation = finishContinuation else { return }
         let host = currentChallengeHost
-        var succeeded = false
-        if case .success = result { succeeded = true }
+        let succeeded: Bool
+        if case .success = result {
+            succeeded = true
+        } else {
+            succeeded = false
+        }
         LogManager.logger.log("[cloudflare] finish \(host ?? "unknown") success=\(succeeded)")
 
         timeoutTask?.cancel()

@@ -78,8 +78,12 @@ actor Reachability {
             }) else {
                 return .none
             }
-            var flags = SCNetworkReachabilityFlags()
-            guard SCNetworkReachabilityGetFlags(reachability, &flags), flags.contains(.reachable) else {
+            var rawFlags: UInt32 = 0
+            guard SCNetworkReachabilityGetFlags(reachability, &rawFlags) else {
+                return .none
+            }
+            let flags = SCNetworkReachabilityFlags(rawValue: rawFlags)
+            guard flags.contains(.reachable) else {
                 return .none
             }
             return flags.contains(.isWWAN) ? .cellular : .wifi

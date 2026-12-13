@@ -535,7 +535,7 @@ extension HistoryView.ViewModel {
             }
         }
 
-        await MainActor.run {
+        await MainActor.run { [fetchedSources, missingItems, entriesByDay] in
             for (sourceKey, source) in fetchedSources {
                 sourceCache[sourceKey] = source
             }
