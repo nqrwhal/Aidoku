@@ -92,10 +92,6 @@ actor CloudflareHandler: NSObject {
     private let cfHostsKey = "cloudflare.cfHosts"
     private let refusedHostsKey = "cloudflare.refusedHosts"
 
-    private static let challengeErrorTitleBytes = Data("challenge-error-title".utf8)
-    private static let challengeErrorTextBytes = Data("challenge-error-text".utf8)
-    private static let justAMomentBytes = Data("Just a moment".utf8)
-
     private static let strippedFetchHeaders: Set<String> = [
         "Cookie", "User-Agent", "Host", "Content-Length", "Accept-Encoding"
     ]
@@ -172,15 +168,9 @@ actor CloudflareHandler: NSObject {
         guard server == "cloudflare" || server == "cloudflare-nginx" else {
             return false
         }
-        // Fast raw-byte pre-scan avoids UTF-8 decode and SwiftSoup DOM parsing on non-challenge 403/429/503 responses.
-        guard
-            data.range(of: Self.challengeErrorTitleBytes) != nil
-                || data.range(of: Self.challengeErrorTextBytes) != nil
-                || data.range(of: Self.justAMomentBytes) != nil
-        else {
+        guard !data.isEmpty, data.contains(UInt8(ascii: "<")), let html = String(data: data, encoding: .utf8) else {
             return false
         }
-        guard let html = String(data: data, encoding: .utf8) else { return false }
         do {
             let doc = try SwiftSoup.parse(html)
             if try doc.getElementById("challenge-error-title") != nil {
