@@ -57,6 +57,8 @@ class ReaderPageViewController: BaseObservingViewController {
     private var sourceId: String?
     private var imageAspectRatio: CGFloat? // Aspect ratio of the image, > 1 means wide image
     private var pageBackground: PageBackground?
+    private var pageBackgroundTask: Task<Void, Never>?
+    private var needsPageBackgroundReload = false
 
     // disable auto page background in double page controller
     var isInDoublePageController = false {
@@ -159,7 +161,14 @@ class ReaderPageViewController: BaseObservingViewController {
             self?.loadPageBackground()
         }
         addObserver(forName: .orientationDidChange) { [weak self] _ in
-            self?.loadPageBackground(forceReload: true)
+            guard let self else { return }
+            if self.view.window != nil {
+                self.loadPageBackground(forceReload: true)
+            } else {
+                self.pageBackgroundTask?.cancel()
+                self.pageBackground = nil
+                self.needsPageBackgroundReload = true
+            }
         }
         for key in [
             "Reader.disableDoubleTap",
@@ -174,8 +183,17 @@ class ReaderPageViewController: BaseObservingViewController {
         }
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if needsPageBackgroundReload {
+            needsPageBackgroundReload = false
+            loadPageBackground(forceReload: true)
+        }
+    }
+
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
+        guard previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle else { return }
         loadPageBackground() // fix page background resetting on system appearance change
     }
 
@@ -217,39 +235,62 @@ class ReaderPageViewController: BaseObservingViewController {
     }
 
     private func loadPageBackground(forceReload: Bool = false) {
+        pageBackgroundTask?.cancel()
+        pageBackgroundTask = nil
+
         // ensure no old gradients are left
         view.layer.sublayers?.removeAll(where: { $0 is CAGradientLayer })
 
-        if
+        guard
             UserDefaults.standard.string(forKey: "Reader.backgroundColor") == "auto",
             !isInDoublePageController,
             pageBackground != nil || pageView?.imageView.image != nil
-        {
-            let background = if !forceReload, let pageBackground {
-                pageBackground
-            } else if let image = pageView?.imageView.image {
-                PageBackground.choose(for: image, isLandscape: {
-                    let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
-                    let orientation = if #available(iOS 16.0, *) {
-                        scene?.effectiveGeometry.interfaceOrientation
-                    } else {
-                        scene?.interfaceOrientation
-                    }
-                    return orientation?.isLandscape ?? false
-                }())
-            } else {
-                PageBackground.color(.clear)
-            }
-            pageBackground = background
-            switch background {
-                case .color(let color):
-                    view.backgroundColor = color
-                case .gradient(let gradient):
-                    gradient.frame = view.bounds
-                    view.layer.insertSublayer(gradient, at: 0)
-            }
-        } else {
+        else {
             view.backgroundColor = nil
+            return
+        }
+
+        if !forceReload, let pageBackground {
+            applyPageBackground(pageBackground)
+            return
+        }
+
+        guard let image = pageView?.imageView.image else {
+            let clearBackground = PageBackground.color(.clear)
+            pageBackground = clearBackground
+            applyPageBackground(clearBackground)
+            return
+        }
+
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        let orientation = if #available(iOS 16.0, *) {
+            scene?.effectiveGeometry.interfaceOrientation
+        } else {
+            scene?.interfaceOrientation
+        }
+        let isLandscape = orientation?.isLandscape ?? false
+        let expectedPage = page
+
+        pageBackgroundTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let spec = PageBackground.chooseSpec(for: image, isLandscape: isLandscape)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.page == expectedPage, !self.isInDoublePageController else { return }
+                let background = spec.makeBackground()
+                self.pageBackground = background
+                self.applyPageBackground(background)
+            }
+        }
+    }
+
+    private func applyPageBackground(_ background: PageBackground) {
+        view.layer.sublayers?.removeAll(where: { $0 is CAGradientLayer })
+        switch background {
+            case .color(let color):
+                view.backgroundColor = color
+            case .gradient(let gradient):
+                gradient.frame = view.bounds
+                view.layer.insertSublayer(gradient, at: 0)
         }
     }
 
@@ -263,11 +304,29 @@ class ReaderPageViewController: BaseObservingViewController {
     }
 
     func clearPage() {
+        pageBackgroundTask?.cancel()
+        pageBackgroundTask = nil
+        pageBackground = nil
+        needsPageBackgroundReload = false
         page = nil
         pageSet = false
-        pageView?.imageView.image = nil
+        pageView?.cancelTasksAndClearImage()
         zoomView?.zoomEnabled = false
         imageAspectRatio = nil
+    }
+
+    /// Evicts decoded image buffers and cancels analysis tasks for off-range pages
+    /// while preserving `imageAspectRatio` so double-page wide-image pairing stays accurate.
+    func evictImagePreservingMetadata() {
+        guard pageSet else { return }
+        pageBackgroundTask?.cancel()
+        pageBackgroundTask = nil
+        pageBackground = nil
+        needsPageBackgroundReload = false
+        pageSet = false
+        didLoadPageSuccessfully = false
+        pageView?.cancelTasksAndClearImage()
+        zoomView?.zoomEnabled = false
     }
 
     /// Check if this is a wide image (aspect ratio > 1)

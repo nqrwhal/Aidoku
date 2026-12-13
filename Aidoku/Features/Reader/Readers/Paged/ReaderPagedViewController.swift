@@ -445,7 +445,7 @@ extension ReaderPagedViewController {
         if let splitPageArray = splitPages[actualPageIndex] {
             let splitIndex = splitIndex(for: index, actualPageIndex: actualPageIndex)
             if splitIndex < splitPageArray.count {
-                targetVC.setPage(splitPageArray[splitIndex], sourceId: sourceId)
+                targetVC.setPage(splitPageArray[splitIndex], sourceId: sourceId, skipProcessing: true)
             }
         } else {
             targetVC.setPage(viewModel.pages[actualPageIndex - 1], sourceId: sourceId)
@@ -486,19 +486,22 @@ extension ReaderPagedViewController {
             guard !pages.isEmpty else { return }
             let sourceKey = viewModel.manga.sourceKey
 
+            var startedFirstPage = false
             if
                 let firstPage = pages.first,
                 let previewController = pageViewControllers.last,
                 case .page = previewController.type
             {
                 previewController.setPage(firstPage, sourceId: sourceKey)
+                startedFirstPage = true
             }
 
             await pagePrefetcher.prefetch(
                 pages: pages,
                 count: pageCount,
                 chapterKey: nextChapter.key,
-                sourceKey: sourceKey
+                sourceKey: sourceKey,
+                startIndex: startedFirstPage ? 1 : 0
             )
         }
     }
@@ -1057,6 +1060,7 @@ extension ReaderPagedViewController: UIPageViewControllerDelegate {
                 }
                 // preload 1 before and pagesToPreload ahead
                 loadPages(in: page - 1 - (usesDoublePages ? 1 : 0)...page + pagesToPreload + (usesDoublePages ? 1 : 0))
+                evictDistantPages(aroundVCIndex: currentIndex)
 
                 if
                     usesDoublePages,
@@ -1421,12 +1425,43 @@ extension ReaderPagedViewController: UIContextMenuInteractionDelegate {
 
 // MARK: - Split Page Store
 extension ReaderPagedViewController {
+    private static let maxSplitStoreChapters = 3
     private static var splitStore: [String: [Int: [Page]]] = [:]
+    private static var splitStoreOrder: [String] = []
     private static var splitPosition: [String: (page: Int, offset: Int)] = [:]
 
     private static func clearSplitPageCache() {
         splitStore.removeAll()
+        splitStoreOrder.removeAll()
         splitPosition.removeAll()
+    }
+
+    private func evictDistantPages(aroundVCIndex currentIndex: Int) {
+        let radius = max(pagesToPreload + 2, 5)
+        let keepLower = currentIndex - radius
+        let keepUpper = currentIndex + radius
+        let minEvictIndex = previousChapter != nil ? 1 : 0
+        let maxEvictIndex = pageViewControllers.count - 1 - (nextChapter != nil ? 1 : 0)
+        guard minEvictIndex <= maxEvictIndex else { return }
+
+        var activeControllers: [ReaderPageViewController] = []
+        if let currentVCs = pageViewController.viewControllers {
+            for controller in currentVCs {
+                if let pageVC = controller as? ReaderPageViewController {
+                    activeControllers.append(pageVC)
+                } else if let doubleVC = controller as? ReaderDoublePageViewController {
+                    activeControllers.append(doubleVC.firstPageController)
+                    activeControllers.append(doubleVC.secondPageController)
+                }
+            }
+        }
+
+        for idx in minEvictIndex...maxEvictIndex where idx < keepLower || idx > keepUpper {
+            let controller = pageViewControllers[idx]
+            guard case .page = controller.type else { continue }
+            if activeControllers.contains(where: { $0 === controller }) { continue }
+            controller.evictImagePreservingMetadata()
+        }
     }
 
     private var splitPageCacheKey: String? {
@@ -1446,6 +1481,13 @@ extension ReaderPagedViewController {
 
     private func cacheSplitPages(_ pages: [Page], at pageIndex: Int) {
         guard let key = splitPageCacheKey, pageIndex >= 1, pageIndex <= viewModel.pages.count else { return }
+        if Self.splitStore[key] == nil {
+            Self.splitStoreOrder.append(key)
+            while Self.splitStoreOrder.count > Self.maxSplitStoreChapters {
+                let oldestKey = Self.splitStoreOrder.removeFirst()
+                Self.splitStore.removeValue(forKey: oldestKey)
+            }
+        }
         Self.splitStore[key, default: [:]][pageIndex] = pages
     }
 

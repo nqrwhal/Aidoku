@@ -11,9 +11,66 @@ enum PageBackground {
     case color(UIColor)
     case gradient(CAGradientLayer)
 
+    enum Spec: Sendable {
+        case color(UIColor)
+        case verticalGradient(top: UIColor, bottom: UIColor)
+
+        @MainActor
+        func makeBackground() -> PageBackground {
+            switch self {
+                case .color(let color):
+                    return .color(color)
+                case .verticalGradient(let top, let bottom):
+                    let gradient = CAGradientLayer()
+                    gradient.colors = [top.cgColor, top.cgColor, bottom.cgColor, bottom.cgColor]
+                    gradient.startPoint = CGPoint(x: 0.5, y: 0)
+                    gradient.endPoint = CGPoint(x: 0.5, y: 1)
+                    return .gradient(gradient)
+            }
+        }
+    }
+
+    private struct RGBAPixel {
+        let r: Int
+        let g: Int
+        let b: Int
+        let a: Int
+
+        static let white = RGBAPixel(r: 255, g: 255, b: 255, a: 255)
+
+        @inline(__always)
+        var isDark: Bool {
+            r < 40 && g < 40 && b < 40 && a > 200
+        }
+
+        @inline(__always)
+        var isWhite: Bool {
+            r + g + b > 740
+        }
+
+        @inline(__always)
+        func isCloseTo(_ other: RGBAPixel) -> Bool {
+            abs(r - other.r) < 30 && abs(g - other.g) < 30 && abs(b - other.b) < 30
+        }
+
+        var uiColor: UIColor {
+            UIColor(
+                red: CGFloat(r) / 255,
+                green: CGFloat(g) / 255,
+                blue: CGFloat(b) / 255,
+                alpha: CGFloat(a) / 255
+            )
+        }
+    }
+
+    @MainActor
+    static func choose(for image: UIImage, isLandscape: Bool) -> PageBackground {
+        chooseSpec(for: image, isLandscape: isLandscape).makeBackground()
+    }
+
     // https://github.com/mihonapp/mihon/blob/fc2c8c06a940392161cf5110e222edbedf9b7e47/core/common/src/main/kotlin/tachiyomi/core/common/util/system/ImageUtil.kt#L333
     // swiftlint:disable:next cyclomatic_complexity
-    static func choose(for image: UIImage, isLandscape: Bool) -> PageBackground {
+    static func chooseSpec(for image: UIImage, isLandscape: Bool) -> Spec {
         guard
             let cgImage = image.cgImage,
             let data = cgImage.dataProvider?.data,
@@ -22,20 +79,27 @@ enum PageBackground {
             return .color(.white)
         }
 
+        let bytesPerPixel = cgImage.bitsPerPixel / 8
+        guard bytesPerPixel >= 4 else {
+            return .color(.white)
+        }
+        let bytesPerRow = cgImage.bytesPerRow
+        let dataLength = CFDataGetLength(data)
+
         @inline(__always)
-        func colorAt(x: Int, y: Int) -> UIColor {
-            let bytesPerPixel = cgImage.bitsPerPixel / 8
-            let bytesPerRow = cgImage.bytesPerRow
+        func pixelAt(x: Int, y: Int) -> RGBAPixel {
             let offset = y * bytesPerRow + x * bytesPerPixel
-            let r = ptr[offset]
-            let g = ptr[offset + 1]
-            let b = ptr[offset + 2]
-            let a = ptr[offset + 3]
-            return UIColor(red: CGFloat(r)/255, green: CGFloat(g)/255, blue: CGFloat(b)/255, alpha: CGFloat(a)/255)
+            guard offset >= 0, offset + 3 < dataLength else { return .white }
+            return RGBAPixel(
+                r: Int(ptr[offset]),
+                g: Int(ptr[offset + 1]),
+                b: Int(ptr[offset + 2]),
+                a: Int(ptr[offset + 3])
+            )
         }
 
-        let width = Int(image.size.width)
-        let height = Int(image.size.height)
+        let width = min(Int(image.size.width), cgImage.width)
+        let height = min(Int(image.size.height), cgImage.height)
         guard width >= 50, height >= 50 else {
             return .color(.white)
         }
@@ -50,41 +114,46 @@ enum PageBackground {
         let leftOffsetX = left - offsetX
         let rightOffsetX = right + offsetX
 
-        let topLeftPixel = colorAt(x: left, y: top)
-        let topRightPixel = colorAt(x: right, y: top)
-        let midLeftPixel = colorAt(x: left, y: midY)
-        let midRightPixel = colorAt(x: right, y: midY)
-        let topCenterPixel = colorAt(x: midX, y: top)
-        let botLeftPixel = colorAt(x: left, y: bot)
-        let bottomCenterPixel = colorAt(x: midX, y: bot)
-        let botRightPixel = colorAt(x: right, y: bot)
+        let topLeftPixel = pixelAt(x: left, y: top)
+        let topRightPixel = pixelAt(x: right, y: top)
+        let midLeftPixel = pixelAt(x: left, y: midY)
+        let midRightPixel = pixelAt(x: right, y: midY)
+        let topCenterPixel = pixelAt(x: midX, y: top)
+        let botLeftPixel = pixelAt(x: left, y: bot)
+        let bottomCenterPixel = pixelAt(x: midX, y: bot)
+        let botRightPixel = pixelAt(x: right, y: bot)
 
-        let topLeftIsDark = topLeftPixel.isDark()
-        let topRightIsDark = topRightPixel.isDark()
-        let midLeftIsDark = midLeftPixel.isDark()
-        let midRightIsDark = midRightPixel.isDark()
-        let topMidIsDark = topCenterPixel.isDark()
-        let botLeftIsDark = botLeftPixel.isDark()
-        let botRightIsDark = botRightPixel.isDark()
+        let topLeftIsDark = topLeftPixel.isDark
+        let topRightIsDark = topRightPixel.isDark
+        let midLeftIsDark = midLeftPixel.isDark
+        let midRightIsDark = midRightPixel.isDark
+        let topMidIsDark = topCenterPixel.isDark
+        let botLeftIsDark = botLeftPixel.isDark
+        let botRightIsDark = botRightPixel.isDark
 
         var darkBG =
             (topLeftIsDark && (botLeftIsDark || botRightIsDark || topRightIsDark || midLeftIsDark || topMidIsDark)) ||
             (topRightIsDark && (botRightIsDark || botLeftIsDark || midRightIsDark || topMidIsDark))
 
-        let topAndBotPixels = [topLeftPixel, topCenterPixel, topRightPixel, botRightPixel, bottomCenterPixel, botLeftPixel]
-        let isNotWhiteAndCloseTo = topAndBotPixels.enumerated().map { index, color in
-            let other = topAndBotPixels[(index + 1) % topAndBotPixels.count]
-            return !color.isWhite() && color.isCloseTo(other)
-        }
-        if isNotWhiteAndCloseTo.allSatisfy({ $0 }) {
-            return .color(topLeftPixel)
+        if
+            !topLeftPixel.isWhite && topLeftPixel.isCloseTo(topCenterPixel)
+            && !topCenterPixel.isWhite && topCenterPixel.isCloseTo(topRightPixel)
+            && !topRightPixel.isWhite && topRightPixel.isCloseTo(botRightPixel)
+            && !botRightPixel.isWhite && botRightPixel.isCloseTo(bottomCenterPixel)
+            && !bottomCenterPixel.isWhite && bottomCenterPixel.isCloseTo(botLeftPixel)
+            && !botLeftPixel.isWhite && botLeftPixel.isCloseTo(topLeftPixel)
+        {
+            return .color(topLeftPixel.uiColor)
         }
 
-        let cornerPixels = [topLeftPixel, topRightPixel, botLeftPixel, botRightPixel]
-        let numberOfWhiteCorners = cornerPixels.filter { $0.isWhite() }.count
+        let numberOfWhiteCorners =
+            (topLeftPixel.isWhite ? 1 : 0) +
+            (topRightPixel.isWhite ? 1 : 0) +
+            (botLeftPixel.isWhite ? 1 : 0) +
+            (botRightPixel.isWhite ? 1 : 0)
         if numberOfWhiteCorners > 2 { darkBG = false }
 
-        var blackColor: UIColor = if topLeftIsDark {
+        var blackPixel: RGBAPixel = if topLeftIsDark {
             topLeftPixel
         } else if topRightIsDark {
             topRightPixel
@@ -104,6 +173,7 @@ enum PageBackground {
         var botWhiteStreak = 0
 
         let scanXs = [left, right, leftOffsetX, rightOffsetX]
+        let step = max(1, height / 25)
         for x in scanXs {
             var whitePixelsStreak = 0
             var whitePixels = 0
@@ -112,12 +182,13 @@ enum PageBackground {
             var blackStreak = false
             var whiteStreak = false
             let notOffset = x == left || x == right
-            let step = max(1, height / 25)
-            let yIndices = stride(from: 0, to: height, by: step).enumerated()
-            for (index, y) in yIndices {
-                let pixel = colorAt(x: x, y: y)
-                let pixelOff = colorAt(x: x + (x < width / 2 ? -offsetX : offsetX), y: y)
-                if pixel.isWhite() {
+            let xOff = x + (x < width / 2 ? -offsetX : offsetX)
+            var index = 0
+            var y = 0
+            while y < height {
+                let pixel = pixelAt(x: x, y: y)
+                let pixelOff = pixelAt(x: xOff, y: y)
+                if pixel.isWhite {
                     whitePixelsStreak += 1
                     whitePixels += 1
                     if notOffset { overallWhitePixels += 1 }
@@ -127,11 +198,13 @@ enum PageBackground {
                     }
                 } else {
                     whitePixelsStreak = 0
-                    if pixel.isDark() && pixelOff.isDark() {
+                    if pixel.isDark && pixelOff.isDark {
                         blackPixels += 1
                         if notOffset { overallBlackPixels += 1 }
                         blackPixelsStreak += 1
                         if blackPixelsStreak >= 14 { blackStreak = true }
+                        index += 1
+                        y += step
                         continue
                     }
                 }
@@ -139,6 +212,8 @@ enum PageBackground {
                     topBlackStreak = blackPixelsStreak
                 }
                 blackPixelsStreak = 0
+                index += 1
+                y += step
             }
             if blackPixelsStreak > 6 {
                 botBlackStreak = blackPixelsStreak
@@ -147,12 +222,12 @@ enum PageBackground {
             }
             if blackPixels > 22 {
                 if x == right || x == rightOffsetX {
-                    blackColor = if topRightIsDark {
+                    blackPixel = if topRightIsDark {
                         topRightPixel
                     } else if botRightIsDark {
                         botRightPixel
                     } else {
-                        blackColor
+                        blackPixel
                     }
                 }
                 darkBG = true
@@ -161,12 +236,12 @@ enum PageBackground {
             } else if blackStreak {
                 darkBG = true
                 if x == right || x == rightOffsetX {
-                    blackColor = if topRightIsDark {
+                    blackPixel = if topRightIsDark {
                         topRightPixel
                     } else if botRightIsDark {
                         botRightPixel
                     } else {
-                        blackColor
+                        blackPixel
                     }
                 }
                 if blackPixels > 18 {
@@ -187,64 +262,32 @@ enum PageBackground {
             darkBG = true
         }
 
+        let blackColor = blackPixel.uiColor
+
         // if the device is in landscape then we can't use gradients
         if isLandscape {
             return .color(darkBG ? blackColor : .white)
         }
 
-        let botCornersIsWhite = botLeftPixel.isWhite() && botRightPixel.isWhite()
-        let topCornersIsWhite = topLeftPixel.isWhite() && topRightPixel.isWhite()
+        let botCornersIsWhite = botLeftPixel.isWhite && botRightPixel.isWhite
+        let topCornersIsWhite = topLeftPixel.isWhite && topRightPixel.isWhite
         let topCornersIsDark = topLeftIsDark && topRightIsDark
         let botCornersIsDark = botLeftIsDark && botRightIsDark
-        let topOffsetCornersIsDark = colorAt(x: leftOffsetX, y: top).isDark() && colorAt(x: rightOffsetX, y: top).isDark()
-        let botOffsetCornersIsDark = colorAt(x: leftOffsetX, y: bot).isDark() && colorAt(x: rightOffsetX, y: bot).isDark()
-
-        let gradientColors: [UIColor]
+        let topOffsetCornersIsDark = pixelAt(x: leftOffsetX, y: top).isDark && pixelAt(x: rightOffsetX, y: top).isDark
+        let botOffsetCornersIsDark = pixelAt(x: leftOffsetX, y: bot).isDark && pixelAt(x: rightOffsetX, y: bot).isDark
 
         if darkBG && botCornersIsWhite {
-            gradientColors = [blackColor, blackColor, .white, .white]
+            return .verticalGradient(top: blackColor, bottom: .white)
         } else if darkBG && topCornersIsWhite {
-            gradientColors = [.white, .white, blackColor, blackColor]
+            return .verticalGradient(top: .white, bottom: blackColor)
         } else if darkBG {
             return .color(blackColor)
         } else if topIsBlackStreak || (topCornersIsDark && topOffsetCornersIsDark && (topMidIsDark || overallBlackPixels > 9)) {
-            gradientColors = [blackColor, blackColor, .white, .white]
-        } else if bottomIsBlackStreak || (botCornersIsDark && botOffsetCornersIsDark && (bottomCenterPixel.isDark() || overallBlackPixels > 9)) {
-            gradientColors = [.white, .white, blackColor, blackColor]
+            return .verticalGradient(top: blackColor, bottom: .white)
+        } else if bottomIsBlackStreak || (botCornersIsDark && botOffsetCornersIsDark && (bottomCenterPixel.isDark || overallBlackPixels > 9)) {
+            return .verticalGradient(top: .white, bottom: blackColor)
         } else {
             return .color(.white)
         }
-
-        let gradient = CAGradientLayer()
-        gradient.colors = gradientColors.map { $0.cgColor }
-        gradient.startPoint = CGPoint(x: 0.5, y: 0)
-        gradient.endPoint = CGPoint(x: 0.5, y: 1)
-        return .gradient(gradient)
-    }
-
-}
-
-private extension UIColor {
-    // swiftlint:disable:next large_tuple
-    var rgba: (r: Int, g: Int, b: Int, a: Int) {
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        getRed(&r, green: &g, blue: &b, alpha: &a)
-        return (Int(r * 255), Int(g * 255), Int(b * 255), Int(a * 255))
-    }
-
-    func isDark() -> Bool {
-        let (r, g, b, a) = self.rgba
-        return r < 40 && g < 40 && b < 40 && a > 200
-    }
-
-    func isWhite() -> Bool {
-        let (r, g, b, _) = self.rgba
-        return r + g + b > 740
-    }
-
-    func isCloseTo(_ other: UIColor) -> Bool {
-        let (r1, g1, b1, _) = self.rgba
-        let (r2, g2, b2, _) = other.rgba
-        return abs(r1 - r2) < 30 && abs(g1 - g2) < 30 && abs(b1 - b2) < 30
     }
 }

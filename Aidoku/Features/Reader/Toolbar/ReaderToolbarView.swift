@@ -9,19 +9,26 @@ import Combine
 import UIKit
 
 class ReaderToolbarView: UIView {
+    private lazy var selectionFeedbackGenerator = UISelectionFeedbackGenerator()
+
     var currentPageValue: Int? {
         didSet {
             if oldValue != currentPageValue {
-                let feedbackGenerator = UISelectionFeedbackGenerator()
-                feedbackGenerator.selectionChanged()
+                selectionFeedbackGenerator.selectionChanged()
             }
         }
     }
     var currentPage: Int? {
-        didSet { updatePageLabels() }
+        didSet {
+            guard oldValue != currentPage else { return }
+            updatePageLabels()
+        }
     }
     var totalPages: Int? {
-        didSet { updatePageLabels() }
+        didSet {
+            guard oldValue != totalPages else { return }
+            updatePageLabels()
+        }
     }
 
     let sliderView = ReaderSliderView()
@@ -46,6 +53,7 @@ class ReaderToolbarView: UIView {
         incognitoModeLabel.font = .systemFont(ofSize: 10)
         incognitoModeLabel.textColor = .secondaryLabel
         incognitoModeLabel.textAlignment = .left
+        incognitoModeLabel.text = NSLocalizedString("INCOGNITO_MODE")
         incognitoModeLabel.isHidden = !AppSettings.general.incognitoMode.get()
         addSubview(incognitoModeLabel)
 
@@ -139,7 +147,6 @@ class ReaderToolbarView: UIView {
                 ? NSLocalizedString("ONE_PAGE_LEFT")
                 : String(format: NSLocalizedString("%i_PAGES_LEFT"), pagesLeft)
         }
-        incognitoModeLabel.text = NSLocalizedString("INCOGNITO_MODE")
     }
 
     func updateSliderPosition() {

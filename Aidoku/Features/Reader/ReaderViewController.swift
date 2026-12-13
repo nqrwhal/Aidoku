@@ -44,6 +44,10 @@ class ReaderViewController: BaseObservingViewController {
     private var forceStartPage: Int?
     private var currentPage = 1
     private var currentPosition: Double?
+    private var lastReportedPages: ClosedRange<Int>?
+    private var lastReportedTotalPages: Int?
+    private var lastDescriptionPages: [AidokuRunner.Page] = []
+    private var hasMarkedCurrentChapterCompleted = false
     private var sessionReadPages: Set<Int> = []
     private var sessionStartDate: Date?
     private var sessionLastInteraction: Date?
@@ -400,9 +404,6 @@ class ReaderViewController: BaseObservingViewController {
                     self?.hideBars()
                 }
             }
-        }
-        addObserver(forName: "Reader.autoScroll") { [weak self] _ in
-            self?.updateAutoScrollButton()
         }
         addObserver(forName: AppSettings.reader.autoScrollPosition.key) { [weak self] _ in
             guard let self else { return }
@@ -1060,6 +1061,9 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
 
         self.chapter = chapter
         self.chaptersToMark = [chapter]
+        self.lastReportedPages = nil
+        self.lastReportedTotalPages = nil
+        self.hasMarkedCurrentChapterCompleted = false
         configureBarToggleTapGestures()
         configureDictionaryLookupGesture()
         configureDictionaryOverlayInteractionMode()
@@ -1077,10 +1081,17 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
     private func setCurrentPages(_ pages: ClosedRange<Int>, position: Double? = nil) {
         guard let totalPages = toolbarView.totalPages else { return }
 
-        updateDescriptionButton(pages: pages)
-        updateAutoScrollButton()
-
         sessionLastInteraction = Date.now
+        currentPosition = position
+
+        if pages == lastReportedPages && totalPages == lastReportedTotalPages {
+            return
+        }
+        lastReportedPages = pages
+        lastReportedTotalPages = totalPages
+
+        updateDescriptionButton(pages: pages)
+
         for page in pages {
             guard page >= 1 && page <= totalPages else { continue }
             sessionReadPages.insert(page)
@@ -1088,7 +1099,6 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
 
         let page = max(1, min(pages.lowerBound, totalPages))
         currentPage = page
-        currentPosition = position
         toolbarView.currentPage = page
         toolbarView.updateSliderPosition()
         // Mark as completed when reaching the last page
@@ -1104,8 +1114,13 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
     }
 
     private func updateDescriptionButton(pages: ClosedRange<Int>) {
-        let pageItems = pages.compactMap { self.pages[safe: $0 - 1]?.toNew() }
-        if pageItems.contains(where: { $0.hasDescription }) {
+        let hasAnyDescription = pages.contains { self.pages[safe: $0 - 1]?.hasDescription == true }
+        if hasAnyDescription {
+            let pageItems = pages.compactMap { self.pages[safe: $0 - 1]?.toNew() }
+            if pageItems == lastDescriptionPages && !descriptionButtonController.view.isHidden && descriptionButtonController.view.alpha == 1 {
+                return
+            }
+            lastDescriptionPages = pageItems
             descriptionButtonController.rootView = ReaderPageDescriptionButtonView(
                 source: source,
                 pages: pageItems
@@ -1115,15 +1130,23 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
                 self.descriptionButtonController.view.alpha = 1
             }
         } else {
+            lastDescriptionPages = []
+            guard !descriptionButtonController.view.isHidden || descriptionButtonController.view.alpha != 0 else {
+                return
+            }
             UIView.animate(withDuration: CATransaction.animationDuration()) {
                 self.descriptionButtonController.view.alpha = 0
             } completion: { _ in
-                self.descriptionButtonController.view.isHidden = true
+                if self.lastDescriptionPages.isEmpty {
+                    self.descriptionButtonController.view.isHidden = true
+                }
             }
         }
     }
 
     func setPages(_ pages: [Page]) {
+        lastReportedPages = nil
+        lastReportedTotalPages = nil
         // If already in a text reader with text pages, just update toolbar - don't trigger any switches
         if
             reader is ReaderPagedTextViewController || reader is ReaderTextViewController,
@@ -1177,7 +1200,8 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
     }
 
     func setCompleted() {
-        guard !AppSettings.general.incognitoMode.get() else { return }
+        guard !hasMarkedCurrentChapterCompleted, !AppSettings.general.incognitoMode.get() else { return }
+        hasMarkedCurrentChapterCompleted = true
 
         Task { [chaptersToMark] in
             await HistoryManager.shared.addHistory(
@@ -1186,7 +1210,8 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
             )
         }
 
-        if AppSettings.downloads.deleteDownloadAfterReading.get() {
+        if AppSettings.downloads.deleteDownloadAfterReading.get(),
+           !chaptersToRemoveDownload.contains(where: { $0.key == chapter.key }) {
             chaptersToRemoveDownload.append(chapter)
         }
     }

@@ -146,15 +146,27 @@ extension ReaderPageView {
         }
         cancelLiveTextAnalysis()
 
-        if var image = page.image {
+        if let sourceImage = page.image {
+            var image = sourceImage
             if !skipProcessing {
-                if UserDefaults.standard.bool(forKey: "Reader.cropBorders") {
-                    image = CropBordersProcessor().process(image) ?? image
-                }
-                if UserDefaults.standard.bool(forKey: "Reader.downsampleImages") {
-                    image = DownsampleProcessor(width: UIScreen.main.bounds.width).process(image) ?? image
-                } else if UserDefaults.standard.bool(forKey: "Reader.upscaleImages") {
-                    image = UpscaleProcessor().process(image) ?? image
+                let cropBorders = UserDefaults.standard.bool(forKey: "Reader.cropBorders")
+                let downsample = UserDefaults.standard.bool(forKey: "Reader.downsampleImages")
+                let upscale = !downsample && UserDefaults.standard.bool(forKey: "Reader.upscaleImages")
+                if cropBorders || downsample || upscale {
+                    let screenWidth = UIScreen.main.bounds.width
+                    image = await Task.detached(priority: .userInitiated) {
+                        var processed = sourceImage
+                        if cropBorders {
+                            processed = CropBordersProcessor().process(processed) ?? processed
+                        }
+                        if downsample {
+                            processed = DownsampleProcessor(width: screenWidth).process(processed) ?? processed
+                        } else if upscale {
+                            processed = UpscaleProcessor().process(processed) ?? processed
+                        }
+                        return processed
+                    }.value
+                    guard self.currentPage == page else { return false }
                 }
             }
             setPageImage(image)
@@ -183,7 +195,12 @@ extension ReaderPageView {
         return await imageRequest(url: url, context: context, source: source)
     }
 
-    static func imageRequest(url: URL, context: PageContext? = nil, source: AidokuRunner.Source?) async -> ImageRequest {
+    static func imageRequest(
+        url: URL,
+        context: PageContext? = nil,
+        source: AidokuRunner.Source?,
+        includeProcessors: Bool = true
+    ) async -> ImageRequest {
         let urlRequest = if !url.isFileURL, let source {
             await source.getModifiedImageRequest(url: url, context: context)
         } else {
@@ -192,22 +209,24 @@ extension ReaderPageView {
 
         var processors: [ImageProcessing] = []
         var usePageProcessor = false
-        if let source {
-            // only process pages if the source supports it and the image isn't downloaded
-            // note: also skips processing raw data pages (assuming final data is already provided and doesn't need to be modified)
-            //       this should probably be changed in the future to be more correct though
-            if source.features.processesPages, !url.isFileURL {
-                processors.append(PageInterceptorProcessor(source: source, pageContext: context))
-                usePageProcessor = true
+        if includeProcessors {
+            if let source {
+                // only process pages if the source supports it and the image isn't downloaded
+                // note: also skips processing raw data pages (assuming final data is already provided and doesn't need to be modified)
+                //       this should probably be changed in the future to be more correct though
+                if source.features.processesPages, !url.isFileURL {
+                    processors.append(PageInterceptorProcessor(source: source, pageContext: context))
+                    usePageProcessor = true
+                }
             }
-        }
-        if UserDefaults.standard.bool(forKey: "Reader.cropBorders") {
-            processors.append(CropBordersProcessor())
-        }
-        if UserDefaults.standard.bool(forKey: "Reader.downsampleImages") {
-            processors.append(DownsampleProcessor(width: UIScreen.main.bounds.width))
-        } else if UserDefaults.standard.bool(forKey: "Reader.upscaleImages") {
-            processors.append(UpscaleProcessor())
+            if UserDefaults.standard.bool(forKey: "Reader.cropBorders") {
+                processors.append(CropBordersProcessor())
+            }
+            if UserDefaults.standard.bool(forKey: "Reader.downsampleImages") {
+                processors.append(DownsampleProcessor(width: UIScreen.main.bounds.width))
+            } else if UserDefaults.standard.bool(forKey: "Reader.upscaleImages") {
+                processors.append(UpscaleProcessor())
+            }
         }
 
         return ImageRequest(
@@ -335,6 +354,11 @@ extension ReaderPageView {
             return true
         }
 
+        let cropBorders = UserDefaults.standard.bool(forKey: "Reader.cropBorders")
+        let downsample = UserDefaults.standard.bool(forKey: "Reader.downsampleImages")
+        let upscale = !downsample && UserDefaults.standard.bool(forKey: "Reader.upscaleImages")
+        let screenWidth = UIScreen.main.bounds.width
+
         let image: UIImage? = await Task.detached {
             guard
                 let imageData = Data(base64Encoded: base64),
@@ -343,18 +367,18 @@ extension ReaderPageView {
                 return nil
             }
 
-            if UserDefaults.standard.bool(forKey: "Reader.cropBorders") {
+            if cropBorders {
                 let processor = CropBordersProcessor()
                 if let processedImage = processor.process(image) {
                     image = processedImage
                 }
             }
-            if UserDefaults.standard.bool(forKey: "Reader.downsampleImages") {
-                let processor = await DownsampleProcessor(width: UIScreen.main.bounds.width)
+            if downsample {
+                let processor = DownsampleProcessor(width: screenWidth)
                 if let processedImage = processor.process(image) {
                     image = processedImage
                 }
-            } else if UserDefaults.standard.bool(forKey: "Reader.upscaleImages") {
+            } else if upscale {
                 let processor = UpscaleProcessor()
                 if let processedImage = processor.process(image) {
                     image = processedImage
@@ -467,6 +491,16 @@ extension ReaderPageView {
                 textView.view.heightAnchor.constraint(greaterThanOrEqualTo: heightAnchor)
             ])
         }
+    }
+
+    func cancelTasksAndClearImage() {
+        imageTask?.cancel()
+        imageTask = nil
+        completion = nil
+        cancelLiveTextAnalysis()
+        cancelDictionaryTextAnalysis()
+        clearDictionaryOverlays()
+        imageView.image = nil
     }
 
     func setPageImage(_ image: UIImage?, gifData: Data? = nil) {

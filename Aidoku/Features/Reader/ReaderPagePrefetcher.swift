@@ -20,9 +20,15 @@ final class ReaderPagePrefetcher {
     private var generation = 0
 
     /// Fetch the first `count` pages of a chapter, skipping any that were already requested.
-    func prefetch(pages: [Page], count: Int, chapterKey: String, sourceKey: String) async {
+    func prefetch(
+        pages: [Page],
+        count: Int,
+        chapterKey: String,
+        sourceKey: String,
+        startIndex: Int = 0
+    ) async {
         let target = min(count, pages.count)
-        let start = prefetchedCounts[chapterKey] ?? 0
+        let start = max(startIndex, prefetchedCounts[chapterKey] ?? 0)
         guard target > start else { return }
         // mark these as requested up front, since building the requests suspends
         prefetchedCounts[chapterKey] = target
@@ -30,8 +36,8 @@ final class ReaderPagePrefetcher {
         let generation = generation
         let source = await SourceManager.shared.source(for: sourceKey)
 
-        var requests: [ImageRequest] = []
         for page in pages[start..<target] {
+            guard generation == self.generation else { return }
             guard
                 page.image == nil,
                 page.zipURL == nil,
@@ -39,11 +45,15 @@ final class ReaderPagePrefetcher {
                 let url = URL(string: imageURL),
                 !url.isFileURL
             else { continue }
-            requests.append(await ReaderPageView.imageRequest(url: url, context: page.context, source: source))
+            let request = await ReaderPageView.imageRequest(
+                url: url,
+                context: page.context,
+                source: source,
+                includeProcessors: false
+            )
+            guard generation == self.generation else { return }
+            prefetcher.startPrefetching(with: [request])
         }
-
-        guard !requests.isEmpty, generation == self.generation else { return }
-        prefetcher.startPrefetching(with: requests)
     }
 
     /// Cancel outstanding fetches and forget what's been requested.
