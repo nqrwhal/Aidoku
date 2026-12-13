@@ -54,19 +54,25 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
     }
 
-    let contentHideView: UIView = {
-        let view = UIView(frame: UIScreen.main.bounds)
+    private var isContentHideViewLoaded = false
+    lazy var contentHideView: UIView = {
+        isContentHideViewLoaded = true
+        let view = UIView(frame: window?.bounds ?? UIScreen.main.bounds)
         view.backgroundColor = .systemBackground
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         return view
     }()
 
     func sceneWillEnterForeground(_ scene: UIScene) {
-        contentHideView.removeFromSuperview()
+        if isContentHideViewLoaded {
+            contentHideView.removeFromSuperview()
+        }
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
-        contentHideView.removeFromSuperview()
+        if isContentHideViewLoaded {
+            contentHideView.removeFromSuperview()
+        }
 
         Task {
             await YearInReviewManager.shared.generateIfAvailable()

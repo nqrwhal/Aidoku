@@ -85,9 +85,30 @@ extension SourceManager {
         let objects: [SourceObjectData] = await CoreDataManager.shared.container.performBackgroundTask { context in
             CoreDataManager.shared.getSources(context: context).map { $0.toData() }
         }
-        var sourcesByKey: [String: AidokuRunner.Source] = [:]
-        for dbSource in objects where !disabledSourceKeys.contains(dbSource.id) {
-            if let source = await dbSource.toNewSource() {
+        let enabledObjects = objects.filter { !disabledSourceKeys.contains($0.id) }
+        guard !enabledObjects.isEmpty else { return [:] }
+
+        let loaded = await withTaskGroup(
+            of: (Int, SourceObjectData, AidokuRunner.Source?).self,
+            returning: [(Int, SourceObjectData, AidokuRunner.Source?)].self
+        ) { group in
+            for (index, dbSource) in enabledObjects.enumerated() {
+                group.addTask {
+                    let source = await dbSource.toNewSource()
+                    return (index, dbSource, source)
+                }
+            }
+            var results: [(Int, SourceObjectData, AidokuRunner.Source?)] = []
+            results.reserveCapacity(enabledObjects.count)
+            for await item in group {
+                results.append(item)
+            }
+            return results
+        }.sorted { $0.0 < $1.0 }
+
+        var sourcesByKey: [String: AidokuRunner.Source] = Dictionary(minimumCapacity: loaded.count)
+        for (_, dbSource, source) in loaded {
+            if let source {
                 if sourcesByKey[source.key] != nil {
                     // remove duplicate coredata sources
                     CoreDataManager.shared.remove(dbSource.objectID)
@@ -122,8 +143,8 @@ extension SourceManager {
     }
 
     func startSourceListsReload(skipUpdateNotification: Bool = false) {
-        if let loadSourcesTask {
-            loadSourcesTask.cancel()
+        if let loadSourceListsTask {
+            loadSourceListsTask.cancel()
             finishSourceListStreams()
         }
 

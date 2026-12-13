@@ -204,7 +204,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             await SourceManager.shared.start()
             await BackupManager.shared.scheduleAutoBackup()
             if #available(iOS 18.0, *) {
-                DictionaryManager.shared.autoUpdateDictionaries()
+                let interval = AppSettings.dictionary.updateInterval.get().timeInterval
+                if interval > 0 && Date.now.timeIntervalSince(AppSettings.dictionary.lastUpdate.get()) >= interval {
+                    DictionaryManager.shared.autoUpdateDictionaries()
+                }
             }
 
             networkObserverId = await Reachability.shared.registerConnectionTypeObserver { connectionType in

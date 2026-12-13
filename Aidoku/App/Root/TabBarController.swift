@@ -22,9 +22,11 @@ class TabBarController: UITabBarController {
 
     private let searchController = SearchViewController()
 
+    private var isLibraryRefreshAccessoryLoaded = false
     private lazy var libraryProgressView = CircularProgressView(frame: CGRect(x: 0, y: 0, width: 20, height: 20))
 
     private lazy var libraryRefreshAccessory: UIView = {
+        isLibraryRefreshAccessoryLoaded = true
         let view = UIView()
 
         let label = UILabel()
@@ -207,10 +209,9 @@ class TabBarController: UITabBarController {
             )
         }
         func commit() {
-            if AppSettings.general.incognitoMode.get() {
-                view.frame = shrunkFrame
-            } else {
-                view.frame = originalFrame
+            let targetFrame = AppSettings.general.incognitoMode.get() ? shrunkFrame : originalFrame
+            if view.frame != targetFrame {
+                view.frame = targetFrame
             }
         }
         if animated {
@@ -266,7 +267,7 @@ extension TabBarController {
     }
 
     override func viewDidLayoutSubviews() {
-        if #unavailable(iOS 26.0) {
+        if #unavailable(iOS 26.0), isLibraryRefreshAccessoryLoaded {
             let height: CGFloat = 48
             let padding: CGFloat = 16
 
