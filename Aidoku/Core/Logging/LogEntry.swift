@@ -12,13 +12,8 @@ struct LogEntry {
     let type: LogType
     let message: String
 
-    private static let dateFormatter: DateFormatter = {
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "MM/dd HH:mm:ss.SSS"
-        return dateFormatter
-    }()
-
     func formatted() -> String {
-        "[\(Self.dateFormatter.string(from: date))] \(type != .default ? "[\(type.toString())] " : "")\(message)"
+        let timestamp = DateFormatterCache.formatter(forFormat: "MM/dd HH:mm:ss.SSS").string(from: date)
+        return "[\(timestamp)] \(type != .default ? "[\(type.toString())] " : "")\(message)"
     }
 }

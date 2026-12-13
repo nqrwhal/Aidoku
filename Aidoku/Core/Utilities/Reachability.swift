@@ -18,56 +18,106 @@ enum NetworkDataType {
 actor Reachability {
     static let shared = Reachability()
 
-    private var observers: [UUID: NWPathMonitor] = [:]
-    private let queue = DispatchQueue(label: "ReachabilityMonitorQueue")
+    private final class SharedPathState: @unchecked Sendable {
+        static let shared = SharedPathState()
 
-    nonisolated static func getConnectionType() -> NetworkDataType {
-        guard let reachability = SCNetworkReachabilityCreateWithName(
-            kCFAllocatorDefault,
-            "www.apple.com/library/test/success.html"
-        ) else {
-            return .none
+        private let lock = NSLock()
+        private let queue = DispatchQueue(label: "ReachabilityMonitorQueue")
+        private let monitor = NWPathMonitor()
+        private var cachedType: NetworkDataType?
+        private var observers: [UUID: @MainActor @Sendable (NetworkDataType) -> Void] = [:]
+
+        private init() {
+            monitor.pathUpdateHandler = { [weak self] path in
+                guard let self else { return }
+                let connectionType = Self.connectionType(for: path)
+                let currentObservers: [@MainActor @Sendable (NetworkDataType) -> Void]
+                self.lock.lock()
+                self.cachedType = connectionType
+                currentObservers = Array(self.observers.values)
+                self.lock.unlock()
+
+                if !currentObservers.isEmpty {
+                    Task { @MainActor in
+                        for observer in currentObservers {
+                            observer(connectionType)
+                        }
+                    }
+                }
+            }
+            monitor.start(queue: queue)
         }
 
-        var flags = SCNetworkReachabilityFlags()
-        let gotFlags: Bool = withUnsafeMutablePointer(to: &flags) {
-            $0.withMemoryRebound(to: UInt32.self, capacity: 1) { ptr in
-                SCNetworkReachabilityGetFlags(reachability, ptr)
+        private static func connectionType(for path: NWPath) -> NetworkDataType {
+            guard path.status == .satisfied else { return .none }
+            if path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) {
+                return .wifi
+            } else if path.usesInterfaceType(.cellular) {
+                return .cellular
+            } else {
+                // Other satisfied interfaces (e.g. loopback / VPN / simulator) default to wifi
+                return .wifi
             }
         }
 
-        guard gotFlags, flags.contains(.reachable) else { return .none }
+        func currentConnectionType() -> NetworkDataType {
+            lock.lock()
+            let cached = cachedType
+            lock.unlock()
+            if let cached {
+                return cached
+            }
+            // Instant kernel route-table check (zero-address sockaddr_in: no DNS lookup)
+            var zeroAddress = sockaddr_in()
+            zeroAddress.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            zeroAddress.sin_family = sa_family_t(AF_INET)
+            guard let reachability = withUnsafePointer(to: &zeroAddress, { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    SCNetworkReachabilityCreateWithAddress(kCFAllocatorDefault, $0)
+                }
+            }) else {
+                return .none
+            }
+            var flags = SCNetworkReachabilityFlags()
+            guard SCNetworkReachabilityGetFlags(reachability, &flags), flags.contains(.reachable) else {
+                return .none
+            }
+            return flags.contains(.isWWAN) ? .cellular : .wifi
+        }
 
-        return flags.contains(.isWWAN) ? .cellular : .wifi
+        func register(_ handle: @escaping @MainActor @Sendable (NetworkDataType) -> Void) -> UUID {
+            let id = UUID()
+            lock.lock()
+            observers[id] = handle
+            let cached = cachedType
+            lock.unlock()
+
+            if let cached {
+                Task { @MainActor in
+                    handle(cached)
+                }
+            }
+            return id
+        }
+
+        func unregister(_ id: UUID) {
+            lock.lock()
+            observers.removeValue(forKey: id)
+            lock.unlock()
+        }
+    }
+
+    nonisolated static func getConnectionType() -> NetworkDataType {
+        SharedPathState.shared.currentConnectionType()
     }
 
     func registerConnectionTypeObserver(
         _ handle: @escaping @MainActor @Sendable (NetworkDataType) -> Void
     ) -> UUID {
-        let monitor = NWPathMonitor()
-        let id = UUID()
-
-        monitor.pathUpdateHandler = { path in
-            let connectionType: NetworkDataType
-            if path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) {
-                connectionType = .wifi
-            } else if path.usesInterfaceType(.cellular) {
-                connectionType = .cellular
-            } else {
-                connectionType = .none
-            }
-            Task { @MainActor in
-                handle(connectionType)
-            }
-        }
-
-        observers[id] = monitor
-        monitor.start(queue: self.queue)
-
-        return id
+        SharedPathState.shared.register(handle)
     }
 
     func unregisterConnectionTypeObserver(_ id: UUID) {
-        observers.removeValue(forKey: id)?.cancel()
+        SharedPathState.shared.unregister(id)
     }
 }

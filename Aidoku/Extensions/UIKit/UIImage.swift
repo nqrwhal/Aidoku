@@ -29,25 +29,32 @@ extension UIImage {
         let albumName =
             name ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
             ?? NSLocalizedString("AIDOKU")
-        func fallback() {
-            UIImageWriteToSavedPhotosAlbum(self, nil, nil, nil)
-            LogManager.logger.error("Failed to save image to album: \(albumName)")
-        }
-        guard let album = fetchAlbum(albumName) else {
-            fallback()
-            return
-        }
 
-        PHPhotoLibrary.shared().performChanges {
-            let request = PHAssetChangeRequest.creationRequestForAsset(from: self)
-            guard
-                let placeholder = request.placeholderForCreatedAsset,
-                let albumChangeRequest = PHAssetCollectionChangeRequest(for: album)
-            else {
+        let image = self
+        Task.detached(priority: .userInitiated) {
+            func fallback() {
+                Task { @MainActor in
+                    UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+                }
+                LogManager.logger.error("Failed to save image to album: \(albumName)")
+            }
+
+            guard let album = fetchAlbum(albumName) else {
                 fallback()
                 return
             }
-            albumChangeRequest.addAssets([placeholder] as NSFastEnumeration)
+
+            PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetChangeRequest.creationRequestForAsset(from: image)
+                guard
+                    let placeholder = request.placeholderForCreatedAsset,
+                    let albumChangeRequest = PHAssetCollectionChangeRequest(for: album)
+                else {
+                    fallback()
+                    return
+                }
+                albumChangeRequest.addAssets([placeholder] as NSFastEnumeration)
+            }
         }
     }
 }

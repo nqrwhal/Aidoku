@@ -74,7 +74,7 @@ extension SettingsTableViewController {
         cell.detailTextLabel?.textColor = .secondaryLabel
         let switchView = UISwitch()
         switchView.defaultsKey = item.key ?? ""
-        switchView.handleChange { isOn in
+        switchView.handleChange { [weak self, weak switchView] isOn in
             if item.authToDisable ?? false && !isOn {
                 let context = LAContext()
                 if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) {
@@ -84,31 +84,31 @@ extension SettingsTableViewController {
                     ) { success, _ in
                         if !success {
                             Task { @MainActor in
-                                switchView.setOn(true, animated: true)
-                                switchView.sendActions(for: .valueChanged)
+                                switchView?.setOn(true, animated: true)
+                                switchView?.sendActions(for: .valueChanged)
                             }
                         }
                     }
                 }
             }
             if let notification = item.notification {
-                self.source?.performAction(key: notification)
+                self?.source?.performAction(key: notification)
                 NotificationCenter.default.post(name: Notification.Name(notification), object: item)
             }
         }
         if let requires = item.requires {
             switchView.isEnabled = UserDefaults.standard.bool(forKey: requires)
-            addObserver(forName: .init(requires)) { _ in
+            addObserver(forName: .init(requires)) { [weak switchView] _ in
                 Task { @MainActor in
-                    switchView.isEnabled = UserDefaults.standard.bool(forKey: requires)
+                    switchView?.isEnabled = UserDefaults.standard.bool(forKey: requires)
                 }
             }
             requireObservers.append(item)
         } else if let requires = item.requiresFalse {
             switchView.isEnabled = !UserDefaults.standard.bool(forKey: requires)
-            addObserver(forName: .init(requires)) { _ in
+            addObserver(forName: .init(requires)) { [weak switchView] _ in
                 Task { @MainActor in
-                    switchView.isEnabled = !UserDefaults.standard.bool(forKey: requires)
+                    switchView?.isEnabled = !UserDefaults.standard.bool(forKey: requires)
                 }
             }
             requireObservers.append(item)
@@ -137,26 +137,26 @@ extension SettingsTableViewController {
         }
         stepperView.stepValue = item.stepValue ?? 1
         stepperView.defaultsKey = item.key ?? ""
-        stepperView.handleChange { _ in
-            cell.detailLabel.text = String(UserDefaults.standard.integer(forKey: item.key ?? ""))
+        stepperView.handleChange { [weak self, weak cell] _ in
+            cell?.detailLabel.text = String(UserDefaults.standard.integer(forKey: item.key ?? ""))
             if let notification = item.notification {
-                self.source?.performAction(key: notification)
+                self?.source?.performAction(key: notification)
                 NotificationCenter.default.post(name: Notification.Name(notification), object: item)
             }
         }
         if let requires = item.requires {
             stepperView.isEnabled = UserDefaults.standard.bool(forKey: requires)
-            NotificationCenter.default.addObserver(forName: Notification.Name(requires), object: nil, queue: nil) { _ in
+            addObserver(forName: .init(requires)) { [weak stepperView] _ in
                 Task { @MainActor in
-                    stepperView.isEnabled = UserDefaults.standard.bool(forKey: requires)
+                    stepperView?.isEnabled = UserDefaults.standard.bool(forKey: requires)
                 }
             }
             requireObservers.append(item)
         } else if let requires = item.requiresFalse {
             stepperView.isEnabled = !UserDefaults.standard.bool(forKey: requires)
-            NotificationCenter.default.addObserver(forName: Notification.Name(requires), object: nil, queue: nil) { _ in
+            addObserver(forName: .init(requires)) { [weak stepperView] _ in
                 Task { @MainActor in
-                    stepperView.isEnabled = !UserDefaults.standard.bool(forKey: requires)
+                    stepperView?.isEnabled = !UserDefaults.standard.bool(forKey: requires)
                 }
             }
             requireObservers.append(item)
@@ -184,13 +184,13 @@ extension SettingsTableViewController {
                    let index = item.values?.firstIndex(of: value) {
                     cell.detailTextLabel?.text = item.titles?[index] ?? item.values?[index]
                 }
-                addObserver(forName: .init(key)) { _ in
+                addObserver(forName: .init(key)) { [weak cell] _ in
                     Task { @MainActor in
                         if
                             let value = UserDefaults.standard.string(forKey: key),
                             let index = item.values?.firstIndex(of: value)
                         {
-                            cell.detailTextLabel?.text = item.titles?[index] ?? item.values?[index]
+                            cell?.detailTextLabel?.text = item.titles?[index] ?? item.values?[index]
                         }
                     }
                 }
@@ -199,20 +199,20 @@ extension SettingsTableViewController {
             if let requires = item.requires {
                 cell.textLabel?.textColor = UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
                 cell.selectionStyle = UserDefaults.standard.bool(forKey: requires) ? .default : .none
-                addObserver(forName: .init(requires)) { _ in
+                addObserver(forName: .init(requires)) { [weak cell] _ in
                     Task { @MainActor in
-                        cell.textLabel?.textColor = UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
-                        cell.selectionStyle = UserDefaults.standard.bool(forKey: requires) ? .default : .none
+                        cell?.textLabel?.textColor = UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
+                        cell?.selectionStyle = UserDefaults.standard.bool(forKey: requires) ? .default : .none
                     }
                 }
                 requireObservers.append(item)
             } else if let requires = item.requiresFalse {
                 cell.textLabel?.textColor = !UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
                 cell.selectionStyle = !UserDefaults.standard.bool(forKey: requires) ? .default : .none
-                addObserver(forName: .init(requires)) { _ in
+                addObserver(forName: .init(requires)) { [weak cell] _ in
                     Task { @MainActor in
-                        cell.textLabel?.textColor = !UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
-                        cell.selectionStyle = !UserDefaults.standard.bool(forKey: requires) ? .default : .none
+                        cell?.textLabel?.textColor = !UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
+                        cell?.selectionStyle = !UserDefaults.standard.bool(forKey: requires) ? .default : .none
                     }
                 }
                 requireObservers.append(item)
@@ -230,13 +230,13 @@ extension SettingsTableViewController {
                    let index = item.values?.firstIndex(of: value) {
                     cell.detailTextLabel?.text = item.titles?[index] ?? item.values?[index]
                 }
-                addObserver(forName: .init(key)) { _ in
+                addObserver(forName: .init(key)) { [weak cell] _ in
                     Task { @MainActor in
                         if
                             let value = UserDefaults.standard.stringArray(forKey: item.key ?? "")?.first,
                             let index = item.values?.firstIndex(of: value)
                         {
-                            cell.detailTextLabel?.text = item.titles?[index] ?? item.values?[index]
+                            cell?.detailTextLabel?.text = item.titles?[index] ?? item.values?[index]
                         }
                     }
                 }
@@ -245,20 +245,20 @@ extension SettingsTableViewController {
             if let requires = item.requires {
                 cell.textLabel?.textColor = UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
                 cell.selectionStyle = UserDefaults.standard.bool(forKey: requires) ? .default : .none
-                addObserver(forName: .init(requires)) { _ in
+                addObserver(forName: .init(requires)) { [weak cell] _ in
                     Task { @MainActor in
-                        cell.textLabel?.textColor = UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
-                        cell.selectionStyle = UserDefaults.standard.bool(forKey: requires) ? .default : .none
+                        cell?.textLabel?.textColor = UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
+                        cell?.selectionStyle = UserDefaults.standard.bool(forKey: requires) ? .default : .none
                     }
                 }
                 requireObservers.append(item)
             } else if let requires = item.requiresFalse {
                 cell.textLabel?.textColor = !UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
                 cell.selectionStyle = !UserDefaults.standard.bool(forKey: requires) ? .default : .none
-                addObserver(forName: .init(requires)) { _ in
+                addObserver(forName: .init(requires)) { [weak cell] _ in
                     Task { @MainActor in
-                        cell.textLabel?.textColor = !UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
-                        cell.selectionStyle = !UserDefaults.standard.bool(forKey: requires) ? .default : .none
+                        cell?.textLabel?.textColor = !UserDefaults.standard.bool(forKey: requires) ? .label : .secondaryLabel
+                        cell?.selectionStyle = !UserDefaults.standard.bool(forKey: requires) ? .default : .none
                     }
                 }
                 requireObservers.append(item)
