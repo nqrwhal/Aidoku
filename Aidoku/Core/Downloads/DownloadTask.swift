@@ -158,6 +158,15 @@ actor DownloadTask: Identifiable {
         guard !downloads.contains(where: { $0 == download }) else { return }
         downloads.append(download)
     }
+
+    func add(downloads newDownloads: [Download]) {
+        guard !newDownloads.isEmpty else { return }
+        var existing = Set(downloads.map(\.chapterIdentifier))
+        downloads.reserveCapacity(downloads.count + newDownloads.count)
+        for download in newDownloads where existing.insert(download.chapterIdentifier).inserted {
+            downloads.append(download)
+        }
+    }
 }
 
 extension DownloadTask {
@@ -291,32 +300,42 @@ extension DownloadTask {
         }
 
         if AppSettings.downloads.parallel.get() {
-            // download pages from the network concurrently
+            // download pages from the network concurrently using a sliding window
             await withTaskGroup(of: PageDownloadResult.self) { taskGroup in
                 let groupSize = max(1, min(source.config?.maximumParallelRequests ?? Self.maxConcurrentPageTasks, Self.maxConcurrentPageTasks))
-                for pageGroup in networkPages.chunked(into: groupSize) {
-                    for page in pageGroup {
+                var nextIndex = 0
+                let initialCount = min(groupSize, networkPages.count)
+                while nextIndex < initialCount {
+                    let page = networkPages[nextIndex]
+                    nextIndex += 1
+                    taskGroup.addTask {
+                        await self.downloadPage(page, source: source, tmpDirectory: tmpDirectory)
+                    }
+                }
+                for await result in taskGroup {
+                    guard tmpDirectory.exists else {
+                        // download was cancelled, stop processing
+                        taskGroup.cancelAll()
+                        return
+                    }
+                    if nextIndex < networkPages.count {
+                        let page = networkPages[nextIndex]
+                        nextIndex += 1
                         taskGroup.addTask {
                             await self.downloadPage(page, source: source, tmpDirectory: tmpDirectory)
                         }
                     }
-                    for await result in taskGroup {
-                        guard tmpDirectory.exists else {
-                            // download was cancelled, stop processing
-                            return
+                    if let data = result.data, let path = result.targetPath {
+                        do {
+                            try data.write(to: path)
+                        } catch {
+                            LogManager.logger.error("Error writing downloaded image: \(error)")
                         }
-                        if let data = result.data, let path = result.targetPath {
-                            do {
-                                try data.write(to: path)
-                            } catch {
-                                LogManager.logger.error("Error writing downloaded image: \(error)")
-                            }
-                        }
-                        await self.incrementProgress(
-                            for: download.chapterIdentifier,
-                            failedPage: result.data == nil ? result.page.pageNumber : nil
-                        )
                     }
+                    await self.incrementProgress(
+                        for: download.chapterIdentifier,
+                        failedPage: result.data == nil ? result.page.pageNumber : nil
+                    )
                 }
             }
         } else {
@@ -576,6 +595,14 @@ extension DownloadTask {
         min(maxRetryDelay, retryBaseDelay * pow(2, Double(attempt)))
     }
 
+    private nonisolated static let retryAfterDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter
+    }()
+
     private nonisolated func retryDelay(from response: URLResponse?) -> TimeInterval? {
         guard
             let httpResponse = response as? HTTPURLResponse,
@@ -592,11 +619,7 @@ extension DownloadTask {
         }
 
         // Retry-After: <http-date> (e.g. "Wed, 21 Oct 2015 07:28:00 GMT")
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "GMT")
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        if let date = formatter.date(from: value) {
+        if let date = Self.retryAfterDateFormatter.date(from: value) {
             return min(Self.maxRetryDelay, max(0, date.timeIntervalSinceNow))
         }
 

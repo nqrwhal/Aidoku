@@ -99,6 +99,18 @@ extension DownloadCache {
         return mangaDirectory.subdirectories[identifier.chapterKey.directoryName] != nil
     }
 
+    // return the set of downloaded chapter directory names for a manga in a single lookup
+    func downloadedChapterKeys(for identifier: MangaIdentifier) -> Set<String> {
+        if !loaded { load() }
+        guard
+            let sourceDirectory = rootDirectory.subdirectories[identifier.sourceKey.directoryName],
+            let mangaDirectory = sourceDirectory.subdirectories[identifier.mangaKey.directoryName]
+        else {
+            return []
+        }
+        return Set(mangaDirectory.subdirectories.keys)
+    }
+
     // check if any chapter subdirectories exist
     func hasDownloadedChapter(from identifier: MangaIdentifier) -> Bool {
         if !loaded { load() }

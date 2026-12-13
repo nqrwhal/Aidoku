@@ -25,6 +25,7 @@ actor DownloadQueue {
     private var totalDownloads: Int = 0
     private var completedDownloads: Int = 0
     private var bgTask: ProgressReporting?
+    private var bgCompletionContinuation: CheckedContinuation<Void, Never>?
     private var sendCancelNotification = true
 
     private static let taskIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".download"
@@ -117,16 +118,19 @@ actor DownloadQueue {
 
     @discardableResult
     func add(chapters: [AidokuRunner.Chapter], manga: AidokuRunner.Manga, autoStart: Bool = true) async -> [Download] {
+        guard !chapters.isEmpty else { return [] }
+        let downloadedKeys = await cache.downloadedChapterKeys(for: manga.identifier)
         var downloads: [Download] = []
+        downloads.reserveCapacity(chapters.count)
         for chapter in chapters {
+            guard !downloadedKeys.contains(chapter.key.directoryName) else {
+                continue
+            }
             let identifier = ChapterIdentifier(
                 sourceKey: manga.sourceKey,
                 mangaKey: manga.key,
                 chapterKey: chapter.key
             )
-            guard !(await cache.isChapterDownloaded(identifier: identifier)) else {
-                continue
-            }
 
             // create tmp directory so we know it's queued
             let tmpDirectory = cache.tmpDirectory(for: identifier)
@@ -135,11 +139,13 @@ actor DownloadQueue {
 
             let download = Download.from(manga: manga, chapter: chapter)
             downloads.append(download)
+        }
+        if !downloads.isEmpty {
             if queue[manga.sourceKey] == nil {
-                queue[manga.sourceKey] = [download]
+                queue[manga.sourceKey] = downloads
             } else {
-                queue[manga.sourceKey]?.append(download)
-                await tasks[manga.sourceKey]?.add(download: download)
+                queue[manga.sourceKey]?.append(contentsOf: downloads)
+                await tasks[manga.sourceKey]?.add(downloads: downloads)
             }
         }
         totalDownloads += downloads.count
@@ -175,8 +181,12 @@ actor DownloadQueue {
                 $0.chapterIdentifier == chapter
             }) {
                 queue[chapter.sourceKey]?.remove(at: queueItem)
+                if queue[chapter.sourceKey]?.isEmpty == true {
+                    queue.removeValue(forKey: chapter.sourceKey)
+                }
             }
         }
+        resumeBackgroundWaiter()
         NotificationCenter.default.post(name: .downloadsCancelled, object: chapters)
         saveQueueState()
     }
@@ -203,6 +213,7 @@ actor DownloadQueue {
             await task.value.cancel()
         }
         queue = [:]
+        resumeBackgroundWaiter()
         NotificationCenter.default.post(name: .downloadsCancelled, object: nil)
         saveQueueState()
     }
@@ -252,6 +263,22 @@ extension DownloadQueue {
         totalDownloads = queue.values.reduce(0) { $0 + $1.count }
         completedDownloads = 0
         bgTask?.progress.totalUnitCount = Int64(totalDownloads)
+        if task == nil {
+            resumeBackgroundWaiter(force: true)
+        }
+    }
+
+    private func waitUntilQueueEmpty() async {
+        guard !queue.isEmpty else { return }
+        await withCheckedContinuation { continuation in
+            bgCompletionContinuation = continuation
+        }
+    }
+
+    private func resumeBackgroundWaiter(force: Bool = false) {
+        guard force || queue.isEmpty else { return }
+        bgCompletionContinuation?.resume()
+        bgCompletionContinuation = nil
     }
 
 #if !targetEnvironment(simulator)
@@ -275,12 +302,8 @@ extension DownloadQueue {
                 await self.setBackgroundTask(task)
                 await self.initAndResumeTasks()
 
-                // wait until downloads complete
-                while true {
-                    if await self.queue.isEmpty {
-                        break
-                    }
-                }
+                // suspend without polling until downloads complete
+                await self.waitUntilQueueEmpty()
 
                 await self.setBackgroundTask(nil)
 
@@ -302,6 +325,7 @@ extension DownloadQueue: DownloadTaskDelegate {
     func taskFinished(task: DownloadTask) async {
         tasks.removeValue(forKey: task.id)
         queue.removeValue(forKey: task.id)
+        resumeBackgroundWaiter()
         saveQueueState()
     }
 
@@ -324,6 +348,7 @@ extension DownloadQueue: DownloadTaskDelegate {
         sourceDownloads.removeAll { $0 == download }
         if sourceDownloads.isEmpty {
             queue.removeValue(forKey: download.chapterIdentifier.sourceKey)
+            resumeBackgroundWaiter()
         } else {
             queue[download.chapterIdentifier.sourceKey] = sourceDownloads
         }
