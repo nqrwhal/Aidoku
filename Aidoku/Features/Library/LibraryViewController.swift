@@ -63,11 +63,13 @@ class LibraryViewController: OldMangaCollectionViewController {
     override var undoManager: UndoManager { libraryUndoManager }
     override var canBecomeFirstResponder: Bool { true }
 
+    private lazy var cachedUsesListLayout = AppSettings.library.listView.get()
     override var usesListLayout: Bool {
         get {
-            AppSettings.library.listView.get()
+            cachedUsesListLayout
         }
         set {
+            cachedUsesListLayout = newValue
             AppSettings.library.listView.set(newValue)
         }
     }
@@ -323,6 +325,7 @@ class LibraryViewController: OldMangaCollectionViewController {
         addObserver(forName: .updateLibrary) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
+                self.cachedUsesListLayout = AppSettings.library.listView.get()
                 self.viewModel.reloadSettings()
                 await self.viewModel.loadLibrary()
                 self.updateEmptyStack()
@@ -430,10 +433,7 @@ class LibraryViewController: OldMangaCollectionViewController {
         addObserver(forName: .updateHistory) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
-                await self.viewModel.fetchUnreads()
-                if self.viewModel.pinType != .unread {
-                    await self.viewModel.loadLibrary()
-                }
+                await self.viewModel.loadLibrary()
                 self.updateDataSource()
             }
         }
@@ -638,9 +638,9 @@ extension LibraryViewController {
     }
 
     @objc func selectAllItems() {
-        for item in dataSource.snapshot().itemIdentifiers {
-            if let indexPath = dataSource.indexPath(for: item) {
-                collectionView.selectItem(at: indexPath, animated: false, scrollPosition: [])
+        for section in 0..<collectionView.numberOfSections {
+            for item in 0..<collectionView.numberOfItems(inSection: section) {
+                collectionView.selectItem(at: IndexPath(item: item, section: section), animated: false, scrollPosition: [])
             }
         }
         updateNavbarItems()
@@ -649,14 +649,15 @@ extension LibraryViewController {
     }
 
     @objc func deselectAllItems() {
-        for item in dataSource.snapshot().itemIdentifiers {
-            if let indexPath = dataSource.indexPath(for: item) {
-                collectionView.deselectItem(at: indexPath, animated: false)
-            }
+        let selected = collectionView.indexPathsForSelectedItems ?? []
+        for indexPath in selected {
+            collectionView.deselectItem(at: indexPath, animated: false)
         }
         updateNavbarItems()
         updateToolbar()
-        reloadItems()
+        if !selected.isEmpty {
+            reloadItems()
+        }
     }
 
     @objc func updateLibraryRefresh(refreshControl: UIRefreshControl? = nil) {
@@ -1276,9 +1277,12 @@ extension LibraryViewController: LibraryCategorySelectionHeaderDelegate {
             }
             locked = viewModel.isCategoryLocked()
             updateLockState()
-            deselectAllItems()
-            updateToolbar()
-            updateNavbarItems()
+            if !(collectionView.indexPathsForSelectedItems?.isEmpty ?? true) {
+                deselectAllItems()
+            } else {
+                updateToolbar()
+                updateNavbarItems()
+            }
 
             await viewModel.loadLibrary()
             updateEmptyStack()
@@ -1720,9 +1724,7 @@ extension LibraryViewController {
             }
 
             Task {
-                for manga in mangaInfo {
-                    await target.viewModel.addToCurrentCategory(manga: manga)
-                }
+                await target.viewModel.addToCurrentCategory(mangaIds: mangaInfo.map(\.id))
 
                 NotificationCenter.default.post(name: .updateMangaCategories, object: nil)
             }
@@ -1731,9 +1733,7 @@ extension LibraryViewController {
         return Task { [weak self] in
             guard let self else { return }
 
-            for manga in mangaInfo {
-                await self.viewModel.removeFromCurrentCategory(manga: manga)
-            }
+            await self.viewModel.removeFromCurrentCategory(mangaIds: mangaInfo.map(\.id))
 
             self.updateDataSource()
         }

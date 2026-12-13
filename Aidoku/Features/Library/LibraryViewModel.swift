@@ -747,19 +747,28 @@ extension LibraryViewModel {
     }
 
     func addToCurrentCategory(manga: MangaInfo) async {
-        guard let currentCategory, isInRealCategory else { return }
+        await addToCurrentCategory(mangaIds: [manga.id])
+    }
+
+    func addToCurrentCategory(mangaIds: [MangaIdentifier]) async {
+        guard let currentCategory, isInRealCategory, !mangaIds.isEmpty else { return }
         await CoreDataManager.shared.addCategoriesToManga(
-            mangaId: manga.id,
+            mangaIds: mangaIds,
             categories: [currentCategory]
         )
     }
 
     func removeFromCurrentCategory(manga: MangaInfo) async {
-        guard let currentCategory, isInRealCategory else { return }
-        pinnedManga.removeAll { $0.id == manga.id }
-        self.manga.removeAll { $0.id == manga.id }
+        await removeFromCurrentCategory(mangaIds: [manga.id])
+    }
+
+    func removeFromCurrentCategory(mangaIds: [MangaIdentifier]) async {
+        guard let currentCategory, isInRealCategory, !mangaIds.isEmpty else { return }
+        let set = Set(mangaIds)
+        pinnedManga.removeAll { set.contains($0.id) }
+        self.manga.removeAll { set.contains($0.id) }
         await CoreDataManager.shared.removeCategoriesFromManga(
-            mangaId: manga.id,
+            mangaIds: mangaIds,
             categories: [currentCategory]
         )
     }

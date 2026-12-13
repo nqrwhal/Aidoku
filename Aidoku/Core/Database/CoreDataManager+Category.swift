@@ -171,8 +171,17 @@ extension CoreDataManager {
     }
 
     func addCategoriesToManga(mangaId: MangaIdentifier, categories: [String]) async {
+        await addCategoriesToManga(mangaIds: [mangaId], categories: categories)
+    }
+
+    func addCategoriesToManga(mangaIds: [MangaIdentifier], categories: [String]) async {
+        guard !mangaIds.isEmpty, !categories.isEmpty else { return }
         await container.performBackgroundTask { context in
-            self.addCategoriesToManga(mangaId: mangaId, categories: categories, context: context)
+            let categoryObjects = categories.compactMap { self.getCategory(title: $0, context: context) }
+            guard !categoryObjects.isEmpty else { return }
+            for mangaId in mangaIds {
+                self.addCategoriesToManga(mangaId: mangaId, categories: categoryObjects, context: context)
+            }
             do {
                 try context.save()
             } catch {
@@ -183,11 +192,19 @@ extension CoreDataManager {
 
     /// Remove categories from library manga.
     func removeCategoriesFromManga(mangaId: MangaIdentifier, categories: [String]) async {
+        await removeCategoriesFromManga(mangaIds: [mangaId], categories: categories)
+    }
+
+    func removeCategoriesFromManga(mangaIds: [MangaIdentifier], categories: [String]) async {
+        guard !mangaIds.isEmpty, !categories.isEmpty else { return }
         await container.performBackgroundTask { context in
-            guard let libraryObject = self.getLibraryManga(mangaId: mangaId, context: context) else { return }
-            for category in categories {
-                guard let categoryObject = self.getCategory(title: category, context: context) else { continue }
-                libraryObject.removeFromCategories(categoryObject)
+            let categoryObjects = categories.compactMap { self.getCategory(title: $0, context: context) }
+            guard !categoryObjects.isEmpty else { return }
+            for mangaId in mangaIds {
+                guard let libraryObject = self.getLibraryManga(mangaId: mangaId, context: context) else { continue }
+                for categoryObject in categoryObjects {
+                    libraryObject.removeFromCategories(categoryObject)
+                }
             }
             do {
                 try context.save()

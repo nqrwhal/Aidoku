@@ -65,17 +65,13 @@ class AddToCategoryViewController: BaseTableViewController {
 
     @objc func done() {
         close()
+        let mangaIds = self.manga.map(\.id)
+        let categoriesToAdd = selectedCategories
         Task {
-            await CoreDataManager.shared.container.performBackgroundTask { [selectedCategories] context in
-                for info in self.manga {
-                    CoreDataManager.shared.addCategoriesToManga(
-                        mangaId: info.id,
-                        categories: selectedCategories,
-                        context: context
-                    )
-                    try? context.save()
-                }
-            }
+            await CoreDataManager.shared.addCategoriesToManga(
+                mangaIds: mangaIds,
+                categories: categoriesToAdd
+            )
             NotificationCenter.default.post(name: .updateMangaCategories, object: manga)
         }
     }
