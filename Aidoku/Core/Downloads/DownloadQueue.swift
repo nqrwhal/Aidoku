@@ -87,12 +87,15 @@ actor DownloadQueue {
 
     private func initAndResumeTasks() async {
         for (sourceKey, downloads) in queue {
-            guard !paused else { return }
+            guard !paused, bgRun?.expired != true else { return }
             if tasks[sourceKey] == nil {
                 let task = DownloadTask(id: sourceKey, cache: cache, downloads: downloads)
                 await task.setDelegate(delegate: self)
-                guard !paused else { return }
-                tasks[sourceKey] = task
+                guard !paused, bgRun?.expired != true else { return }
+                guard queue[sourceKey] != nil else { continue }
+                if tasks[sourceKey] == nil {
+                    tasks[sourceKey] = task
+                }
             }
             await tasks[sourceKey]?.resume()
         }
@@ -104,8 +107,14 @@ actor DownloadQueue {
         if #available(iOS 26.0, *), AppSettings.downloads.background.get() {
             if bgTask == nil {
                 await start()
+            } else if let bgRun, !bgRun.expired {
+                await initAndResumeTasks()
             }
+        } else {
+            await initAndResumeTasks()
         }
+
+        guard !paused, bgRun?.expired != true else { return }
 
         await withTaskGroup(of: Void.self) { group in
             for task in tasks.values {
