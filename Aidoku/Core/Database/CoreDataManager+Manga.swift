@@ -186,4 +186,28 @@ extension CoreDataManager {
             scanlators: object?.scanlatorFilter
         )
     }
+
+    /// Fetch non-empty language and scanlator filters for a set of manga in a single query.
+    func getMangaChapterFiltersBatch(
+        for mangaIds: Set<MangaIdentifier>,
+        context: NSManagedObjectContext
+    ) -> [MangaIdentifier: (lang: String?, scanlators: Set<String>?)] {
+        guard !mangaIds.isEmpty else { return [:] }
+        let request = MangaObject.fetchRequest()
+        request.predicate = NSPredicate(format: "langFilter != nil OR scanlatorFilter != nil")
+        request.propertiesToFetch = ["sourceId", "id", "langFilter", "scanlatorFilter"]
+        request.returnsObjectsAsFaults = false
+        guard let objects = try? context.fetch(request) else { return [:] }
+
+        var result: [MangaIdentifier: (lang: String?, scanlators: Set<String>?)] = [:]
+        for object in objects {
+            let id = object.identifier
+            guard mangaIds.contains(id) else { continue }
+            let scanlatorSet = (object.scanlatorFilter?.isEmpty ?? true) ? nil : Set(object.scanlatorFilter!)
+            if object.langFilter != nil || scanlatorSet != nil {
+                result[id] = (object.langFilter, scanlatorSet)
+            }
+        }
+        return result
+    }
 }
