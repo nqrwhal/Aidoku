@@ -114,7 +114,7 @@ extension LocalFileManager {
             name: url.lastPathComponent,
             pageCount: pageEntries.count,
             fileType: fileType,
-            comicInfo: ComicInfo.load(from: url)
+            comicInfo: ComicInfo.load(from: archive)
         )
     }
 }
@@ -507,7 +507,7 @@ extension LocalFileManager {
         }
 
         // remove the manga entry once no chapters remain
-        if await LocalFileDataManager.shared.fetchChapters(mangaId: mangaId).isEmpty {
+        if !(await LocalFileDataManager.shared.hasChapters(mangaId: mangaId)) {
             await removeManga(with: mangaId)
         }
     }

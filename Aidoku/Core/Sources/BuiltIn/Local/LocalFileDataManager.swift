@@ -266,6 +266,17 @@ extension LocalFileDataManager {
         return filePath
     }
 
+    func hasChapters(mangaId: String) -> Bool {
+        let request = ChapterObject.fetchRequest()
+        request.predicate = NSPredicate(
+            format: "mangaId == %@ AND sourceId == %@",
+            mangaId,
+            LocalSourceRunner.sourceKey
+        )
+        request.fetchLimit = 1
+        return ((try? self.context.count(for: request)) ?? 0) > 0
+    }
+
     // removes unavailable chapters for a manga and returns a list of file names of chapters remaining in the db
     func removeMissingChapters(
         mangaId: String,
@@ -279,27 +290,27 @@ extension LocalFileDataManager {
                 mangaId,
                 LocalSourceRunner.sourceKey
             )
+            request.relationshipKeyPathsForPrefetching = ["fileInfo"]
             return (try? self.context.fetch(request)) ?? []
         }()
 
-        // remove chapters from db that no longer exist on disk
-        let chaptersToRemove = dbChapters.filter { chapter in
-            guard let path = chapter.fileInfo?.path else { return false }
+        // single pass: delete chapters no longer on disk and collect remaining file names
+        var dbChapterFileNames = Set<String>(minimumCapacity: dbChapters.count)
+        var deletedAny = false
+        for chapter in dbChapters {
+            guard let path = chapter.fileInfo?.path else { continue }
             let fileName = URL(fileURLWithPath: path).lastPathComponent
-            return !availableChapters.contains(fileName)
-        }
-        for chapter in chaptersToRemove {
-            self.context.delete(chapter)
+            if availableChapters.contains(fileName) {
+                dbChapterFileNames.insert(fileName)
+            } else {
+                self.context.delete(chapter)
+                deletedAny = true
+            }
         }
 
-        try? self.context.save()
-
-        // get db chapters file names
-        let dbChapterFileNames: Set<String> = Set(dbChapters.compactMap { chapter in
-            guard !chaptersToRemove.contains(chapter) else { return nil }
-            guard let path = chapter.fileInfo?.path else { return nil }
-            return URL(fileURLWithPath: path).lastPathComponent
-        })
+        if deletedAny {
+            try? self.context.save()
+        }
 
         return dbChapterFileNames
     }
@@ -437,14 +448,20 @@ extension LocalFileDataManager {
                 guard let coverUrl = $0.cover, let url = URL(string: coverUrl) else { return true }
                 return !url.exists
             }
-        for manga in toFixCovers {
-            // try to find a cover image in the manga folder
-            for ext in LocalFileManager.allowedImageExtensions {
-                let coverPath = mangaFolders.first(where: { $0.lastPathComponent == manga.id })?
-                    .appendingPathComponent("cover.\(ext)")
-                if let coverPath, coverPath.exists {
-                    manga.cover = coverPath.absoluteString
-                    break
+        if !toFixCovers.isEmpty {
+            let foldersByName = Dictionary(
+                mangaFolders.map { ($0.lastPathComponent, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for manga in toFixCovers {
+                guard let folder = foldersByName[manga.id] else { continue }
+                // try to find a cover image in the manga folder
+                for ext in LocalFileManager.allowedImageExtensions {
+                    let coverPath = folder.appendingPathComponent("cover.\(ext)")
+                    if coverPath.exists {
+                        manga.cover = coverPath.absoluteString
+                        break
+                    }
                 }
             }
         }

@@ -56,7 +56,7 @@ enum LocalFileNameParser {
 
 // MARK: - Regex Patterns
 extension LocalFileNameParser {
-    private static let mangaSeriesPatterns: [String] = [
+    private static let mangaSeriesPatterns: [NSRegularExpression] = [
         // Thai Volume: เล่ม n -> Volume n
         #"(?<Series>.+?)(เล่ม|เล่มที่)(\s)?(\.?)(\s|_)?(?<Volume>\d+(\-\d+)?(\.\d+)?)"#,
         // Russian Volume: Том n -> Volume n, Тома n -> Volume
@@ -145,9 +145,9 @@ extension LocalFileNameParser {
         #"^(?!Vol)(?<Series>.*)( |_|-)(ch?)\d+"#,
         // Japanese Volume: n巻 -> Volume n
         #"(?<Series>.+?)第(?<Volume>\d+(?:(\-)\d+)?)巻"#
-    ]
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
-    private static let mangaVolumePatterns: [String] = [
+    private static let mangaVolumePatterns: [NSRegularExpression] = [
         // Thai Volume: เล่ม n -> Volume n
         #"(เล่ม|เล่มที่)(\s)?(\.?)(\s|_)?(?<Volume>\d+(\-\d+)?(\.\d+)?)"#,
         // Dance in the Vampire Bund v16-17, Dance in the Vampire Bund Tome 1
@@ -184,9 +184,9 @@ extension LocalFileNameParser {
         #"Том(а?)(\.?)(\s|_)?(?<Volume>\d+(?:(\-)\d+)?)"#,
         // Russian Volume: n Том -> Volume n
         #"(\s|_)?(?<Volume>\d+(?:(\-)\d+)?)(\s|_)Том(а?)"#
-    ]
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
-    private static let mangaChapterPatterns: [String] = [
+    private static let mangaChapterPatterns: [NSRegularExpression] = [
         // Thai Chapter: บทที่ n -> Chapter n, ตอนที่ n -> Chapter n, เล่ม n -> Volume n, เล่มที่ n -> Volume n
         #"(?<Volume>((เล่ม|เล่มที่))?(\s|_)?\.?\d+)(\s|_)(บทที่|ตอนที่)\.?(\s|_)?(?<Chapter>\d+)"#,
         // Historys Strongest Disciple Kenichi_v11_c90-98.zip, ...c90.5-100.5
@@ -219,7 +219,7 @@ extension LocalFileNameParser {
         #"第?(?<Chapter>\d+(?:\.\d+|-\d+)?)話"#,
         // Russian Chapter: n Главa -> Chapter n
         #"(?!Том)(?<!Том\.)\s\d+(\s|_)?(?<Chapter>\d+(?:\.\d+|-\d+)?)(\s|_)(Глава|глава|Главы|Глава)"#
-    ]
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
     // An additional check to avoid situations like "One Piece - Vol 4 ch 2 - vol 6 omakes"
     private static let duplicateVolumeRegex = regex(#"(?i)(vol\.?|volume|v)(\s|_)*\d+.*?(vol\.?|volume|v)(\s|_)*\d+"#)
@@ -237,18 +237,29 @@ extension LocalFileNameParser {
 
 // MARK: - Helpers
 extension LocalFileNameParser {
+    private static let titleTrimCharacters = CharacterSet(charactersIn: "\0\t\r -,")
+    private static let duplicateTrimCharacters = CharacterSet(charactersIn: " -_")
+
     // find the first match for any of the given patterns and return a named group value
-    private static func firstMatchGroup(_ patterns: [String], in text: String, groupName: String) -> (String?, hasPart: Bool) {
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let matches = regex.matches(in: text, range: text.range())
-                for match in matches {
-                    if let range = Range(match.range(withName: groupName), in: text), !range.isEmpty {
-                        let value = String(text[range])
-                        let hasPart = match.range(withName: "Part").location != NSNotFound
-                        return (value, hasPart)
-                    }
+    private static func firstMatchGroup(_ patterns: [NSRegularExpression], in text: String, groupName: String) -> (String?, hasPart: Bool) {
+        let fullRange = text.range()
+        for regex in patterns {
+            var matchedValue: String?
+            var matchedPart = false
+            regex.enumerateMatches(in: text, range: fullRange) { match, _, stop in
+                guard
+                    let match,
+                    let range = Range(match.range(withName: groupName), in: text),
+                    !range.isEmpty
+                else {
+                    return
                 }
+                matchedValue = String(text[range])
+                matchedPart = match.range(withName: "Part").location != NSNotFound
+                stop.pointee = true
+            }
+            if let matchedValue {
+                return (matchedValue, matchedPart)
             }
         }
         return (nil, false)
@@ -278,7 +289,7 @@ extension LocalFileNameParser {
         var result = title
         result = result.replacingOccurrences(of: "_", with: " ")
         result = removeEditionTagHolders(result)
-        result = result.trimmingCharacters(in: ["\0", "\t", "\r", " ", "-", ","])
+        result = result.trimmingCharacters(in: titleTrimCharacters)
         result = emptySpaceRegex.stringByReplacingMatches(in: result, range: result.range(), withTemplate: " ")
         return result
     }
@@ -315,14 +326,15 @@ extension LocalFileNameParser {
 
     // Checks for a duplicate volume marker and removes it
     private static func removeDuplicateVolumeIfExists(_ filename: String) -> String {
+        let fullRange = filename.range()
         // if this contains a volume range pattern, don't process as duplicate (v1-v2, edge case)
-        guard volumeRangeRegex.firstMatch(in: filename, range: filename.range()) == nil else {
+        guard volumeRangeRegex.firstMatch(in: filename, range: fullRange) == nil else {
             return filename
         }
 
         // Find the start position of the first volume marker
         guard
-            let duplicateMatch = duplicateVolumeRegex.firstMatch(in: filename, range: filename.range()),
+            let duplicateMatch = duplicateVolumeRegex.firstMatch(in: filename, range: fullRange),
             let firstVolumeStart = Range(duplicateMatch.range(at: 1), in: filename)?.lowerBound
         else {
             return filename
@@ -340,7 +352,7 @@ extension LocalFileNameParser {
         if let secondVolumeMatch = volumeNumberRegex.firstMatch(in: filename, range: NSRange(volumeNumberEnd..<filename.endIndex, in: filename)) {
             // Truncate the filename at the second volume marker
             let truncateIndex = filename.index(filename.startIndex, offsetBy: secondVolumeMatch.range.location)
-            return filename[..<truncateIndex].trimmingCharacters(in: [" ", "-", "_"])
+            return filename[..<truncateIndex].trimmingCharacters(in: duplicateTrimCharacters)
         }
 
         return filename
@@ -348,14 +360,15 @@ extension LocalFileNameParser {
 
     // Removes duplicate chapter markers from filename, keeping only the first occurrence
     private static func removeDuplicateChapterIfExists(_ filename: String) -> String {
+        let fullRange = filename.range()
         // If this contains a chapter range pattern, don't process as duplicate (c1-c2, edge case)
-        guard chapterRangeRegex.firstMatch(in: filename, range: filename.range()) == nil else {
+        guard chapterRangeRegex.firstMatch(in: filename, range: fullRange) == nil else {
             return filename
         }
 
         // Find the start position of the first chapter marker
         guard
-            let duplicateMatch = duplicateChapterRegex.firstMatch(in: filename, range: filename.range()),
+            let duplicateMatch = duplicateChapterRegex.firstMatch(in: filename, range: fullRange),
             let firstChapterStart = Range(duplicateMatch.range(at: 1), in: filename)?.lowerBound
         else {
             return filename
@@ -373,7 +386,7 @@ extension LocalFileNameParser {
         if let secondChapterMatch = chapterNumberRegex.firstMatch(in: filename, range: NSRange(chapterNumberEnd..<filename.endIndex, in: filename)) {
             // Truncate the filename at the second chapter marker
             let truncateIndex = filename.index(filename.startIndex, offsetBy: secondChapterMatch.range.location)
-            return filename[..<truncateIndex].trimmingCharacters(in: [" ", "-", "_"])
+            return filename[..<truncateIndex].trimmingCharacters(in: duplicateTrimCharacters)
         }
 
         return filename
