@@ -20,12 +20,27 @@ actor DownloadQueue {
     private var tasks: [String: DownloadTask] = [:] // tasks for each source
     private var progressBlocks: [ChapterIdentifier: (Int, Int) -> Void] = [:]
 
+    private enum BackgroundWaitResult {
+        case completed
+        case expired
+    }
+
+    private struct BackgroundRun {
+        let id: UUID
+        let task: ProgressReporting
+        let complete: @Sendable (Bool) -> Void
+        var expired = false
+    }
+
     private var paused = false
     private var registeredTask = false
     private var totalDownloads: Int = 0
     private var completedDownloads: Int = 0
-    private var bgTask: ProgressReporting?
-    private var bgCompletionContinuation: CheckedContinuation<Void, Never>?
+    private var bgRun: BackgroundRun?
+    private var bgTask: ProgressReporting? { bgRun?.task }
+    private var bgCompletionContinuation: CheckedContinuation<BackgroundWaitResult, Never>?
+    private var pendingExpiredBgRunIds: Set<UUID> = []
+    private var completedBgRunIds: [UUID] = []
     private var sendCancelNotification = true
 
     private static let taskIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".download"
@@ -72,9 +87,11 @@ actor DownloadQueue {
 
     private func initAndResumeTasks() async {
         for (sourceKey, downloads) in queue {
+            guard !paused else { return }
             if tasks[sourceKey] == nil {
                 let task = DownloadTask(id: sourceKey, cache: cache, downloads: downloads)
                 await task.setDelegate(delegate: self)
+                guard !paused else { return }
                 tasks[sourceKey] = task
             }
             await tasks[sourceKey]?.resume()
@@ -258,27 +275,97 @@ actor DownloadQueue {
 }
 
 extension DownloadQueue {
-    private func setBackgroundTask(_ task: ProgressReporting?) {
-        bgTask = task
+    private func beginBackgroundRun(
+        _ task: ProgressReporting,
+        id: UUID,
+        complete: @escaping @Sendable (Bool) -> Void
+    ) -> Bool {
+        if pendingExpiredBgRunIds.contains(id) || completedBgRunIds.contains(id) {
+            return false
+        }
+        if let existing = bgRun {
+            completeBackgroundRun(id: existing.id, success: false)
+        }
+        bgRun = BackgroundRun(id: id, task: task, complete: complete)
         totalDownloads = queue.values.reduce(0) { $0 + $1.count }
         completedDownloads = 0
         bgTask?.progress.totalUnitCount = Int64(totalDownloads)
-        if task == nil {
-            resumeBackgroundWaiter(force: true)
-        }
+        return true
     }
 
-    private func waitUntilQueueEmpty() async {
-        guard !queue.isEmpty else { return }
-        await withCheckedContinuation { continuation in
+    private func markBackgroundRunExpired(id: UUID) -> Bool {
+        guard !completedBgRunIds.contains(id) else { return false }
+        if var run = bgRun, run.id == id {
+            guard !run.expired else { return false }
+            run.expired = true
+            bgRun = run
+            paused = true
+            if let continuation = bgCompletionContinuation {
+                bgCompletionContinuation = nil
+                continuation.resume(returning: .expired)
+            }
+            return true
+        }
+        // Expiration arrived before beginBackgroundRun(id:) ran on this actor.
+        guard pendingExpiredBgRunIds.insert(id).inserted else { return false }
+        paused = true
+        return true
+    }
+
+    private func waitUntilQueueEmpty(runId: UUID) async -> BackgroundWaitResult {
+        guard let run = bgRun, run.id == runId, !run.expired else {
+            return .expired
+        }
+        guard !queue.isEmpty else {
+            return .completed
+        }
+        return await withCheckedContinuation { continuation in
             bgCompletionContinuation = continuation
         }
     }
 
-    private func resumeBackgroundWaiter(force: Bool = false) {
-        guard force || queue.isEmpty else { return }
-        bgCompletionContinuation?.resume()
+    private func resumeBackgroundWaiter() {
+        guard queue.isEmpty else { return }
+        guard let continuation = bgCompletionContinuation else { return }
         bgCompletionContinuation = nil
+        continuation.resume(returning: .completed)
+    }
+
+    private func completeBackgroundRun(
+        id: UUID,
+        success: Bool,
+        fallbackComplete: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        guard !completedBgRunIds.contains(id) else { return }
+
+        if let run = bgRun, run.id == id {
+            if success && run.expired {
+                return
+            }
+            bgRun = nil
+            pendingExpiredBgRunIds.remove(id)
+            recordCompletedBgRunId(id)
+            totalDownloads = queue.values.reduce(0) { $0 + $1.count }
+            completedDownloads = 0
+            if let continuation = bgCompletionContinuation {
+                bgCompletionContinuation = nil
+                continuation.resume(returning: success ? .completed : .expired)
+            }
+            run.complete(success)
+            return
+        }
+
+        if !success, pendingExpiredBgRunIds.remove(id) != nil {
+            recordCompletedBgRunId(id)
+            fallbackComplete?(false)
+        }
+    }
+
+    private func recordCompletedBgRunId(_ id: UUID) {
+        completedBgRunIds.append(id)
+        if completedBgRunIds.count > 16 {
+            completedBgRunIds.removeFirst(completedBgRunIds.count - 16)
+        }
     }
 
 #if !targetEnvironment(simulator)
@@ -290,24 +377,29 @@ extension DownloadQueue {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskIdentifier, using: nil) { @Sendable [weak self] task in
             guard let self, let task = task as? BGContinuedProcessingTask else { return }
 
+            let runId = UUID()
+            let completeTask: @Sendable (Bool) -> Void = { success in
+                task.expirationHandler = nil
+                task.setTaskCompleted(success: success)
+            }
+
             task.expirationHandler = {
-                Task {
+                Task { @Sendable in
+                    guard await self.markBackgroundRunExpired(id: runId) else { return }
                     await DownloadManager.shared.pauseDownloads()
-                    await self.setBackgroundTask(nil)
+                    await self.completeBackgroundRun(id: runId, success: false, fallbackComplete: completeTask)
                 }
-                task.setTaskCompleted(success: false)
             }
 
             Task { @Sendable in
-                await self.setBackgroundTask(task)
+                guard await self.beginBackgroundRun(task, id: runId, complete: completeTask) else { return }
                 await self.initAndResumeTasks()
 
-                // suspend without polling until downloads complete
-                await self.waitUntilQueueEmpty()
+                // suspend without polling until downloads complete or the task expires
+                let result = await self.waitUntilQueueEmpty(runId: runId)
+                guard result == .completed else { return }
 
-                await self.setBackgroundTask(nil)
-
-                task.setTaskCompleted(success: true)
+                await self.completeBackgroundRun(id: runId, success: true)
             }
         }
     }
