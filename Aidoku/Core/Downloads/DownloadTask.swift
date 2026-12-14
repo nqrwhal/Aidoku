@@ -785,6 +785,9 @@ extension DownloadTask {
                 return
             }
 
+            await cache.add(chapter: download.chapterIdentifier)
+            guard isCurrentOperation(operationId) else { return }
+
             // save manga cover if not already present
             let mangaDirectory = cache.directory(for: download.mangaIdentifier)
             let coverPath = mangaDirectory.appendingPathComponent("cover.png")
@@ -800,8 +803,6 @@ extension DownloadTask {
                 }
             }
 
-            guard isCurrentOperation(operationId) else { return }
-            await cache.add(chapter: download.chapterIdentifier)
             guard isCurrentOperation(operationId) else { return }
             if let downloadIndex = downloads.firstIndex(where: { $0 == download }) {
                 downloads[downloadIndex].status = .finished
