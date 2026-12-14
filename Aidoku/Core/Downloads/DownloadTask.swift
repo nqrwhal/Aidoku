@@ -31,6 +31,7 @@ actor DownloadTask: Identifiable {
 
     private struct ActiveChapterOperation {
         let id: UUID
+        let downloadId: UUID
         let chapter: ChapterIdentifier
         let task: Task<Void, Never>
     }
@@ -77,8 +78,8 @@ actor DownloadTask: Identifiable {
         guard !running, !finished else { return }
         running = true
         if
-            let activeChapter = activeOperation?.chapter,
-            let index = downloads.firstIndex(where: { $0.chapterIdentifier == activeChapter }),
+            let activeDownloadId = activeOperation?.downloadId,
+            let index = downloads.firstIndex(where: { $0.uuid == activeDownloadId }),
             downloads[index].status == .paused
         {
             downloads[index].status = .downloading
@@ -96,33 +97,68 @@ actor DownloadTask: Identifiable {
         }
     }
 
-    func cancel(manga: MangaIdentifier? = nil, chapter: ChapterIdentifier? = nil) async {
+    func cancel(
+        manga: MangaIdentifier? = nil,
+        chapter: ChapterIdentifier? = nil,
+        requestIds: Set<UUID>? = nil
+    ) async {
         if let chapter {
-            guard let index = downloads.firstIndex(where: { $0.chapterIdentifier == chapter }) else { return }
+            let matches: (Download) -> Bool = { download in
+                if let requestIds {
+                    requestIds.contains(download.uuid)
+                } else {
+                    download.chapterIdentifier == chapter
+                }
+            }
+            guard let index = downloads.firstIndex(where: matches) else { return }
             var download = downloads.remove(at: index)
             download.status = .cancelled
-            let operationToDrain = activeOperation?.chapter == chapter ? invalidateActiveOperation() : nil
-            cache.tmpDirectory(for: chapter).removeItem()
+            let shouldInvalidate: Bool = if let active = activeOperation {
+                requestIds?.contains(active.downloadId) ?? (active.chapter == chapter)
+            } else {
+                false
+            }
+            let operationToDrain = shouldInvalidate ? invalidateActiveOperation() : nil
+            if !downloads.contains(where: { $0.chapterIdentifier == chapter }) {
+                cache.tmpDirectory(for: chapter).removeItem()
+            }
             await operationToDrain?.value
             await delegate?.downloadCancelled(download: download)
             await finishIfDrained()
         } else if let manga {
             var cancelledDownloads: [Download] = []
             downloads.removeAll { download in
-                guard download.mangaIdentifier == manga else { return false }
+                let matched = if let requestIds {
+                    requestIds.contains(download.uuid)
+                } else {
+                    download.mangaIdentifier == manga
+                }
+                guard matched else { return false }
                 var cancelled = download
                 cancelled.status = .cancelled
                 cancelledDownloads.append(cancelled)
                 return true
             }
-            let operationToDrain = activeOperation?.chapter.mangaIdentifier == manga ? invalidateActiveOperation() : nil
-            cache.directory(for: manga)
-                .contentsIncludingHidden
-                .filter {
-                    $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
-                        && !cache.hasFailureMarker(inTmpDirectory: $0)
+            let shouldInvalidate: Bool = if let active = activeOperation {
+                requestIds?.contains(active.downloadId) ?? (active.chapter.mangaIdentifier == manga)
+            } else {
+                false
+            }
+            let operationToDrain = shouldInvalidate ? invalidateActiveOperation() : nil
+            let remainingChapters = Set(downloads.map(\.chapterIdentifier))
+            if requestIds != nil {
+                for cancelled in cancelledDownloads where !remainingChapters.contains(cancelled.chapterIdentifier) {
+                    cache.tmpDirectory(for: cancelled.chapterIdentifier).removeItem()
                 }
-                .forEach { $0.removeItem() }
+            } else {
+                cache.directory(for: manga)
+                    .contentsIncludingHidden
+                    .filter {
+                        $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
+                            && !cache.hasFailureMarker(inTmpDirectory: $0)
+                    }
+                    .forEach { $0.removeItem() }
+            }
             await operationToDrain?.value
             for download in cancelledDownloads {
                 await delegate?.downloadCancelled(download: download)
@@ -141,6 +177,7 @@ actor DownloadTask: Identifiable {
             }
             downloads.removeAll()
             let operationToDrain = invalidateActiveOperation()
+            let workerToDrain = workerTask
             resetCurrentChapterState()
             workerTask?.cancel()
             // remove cached tmp directories
@@ -154,27 +191,35 @@ actor DownloadTask: Identifiable {
                     .forEach { $0.removeItem() }
             }
             await operationToDrain?.value
+            await workerToDrain?.value
             await delegate?.taskCancelled(task: self)
         }
     }
 
-    func cancel(chapters: [ChapterIdentifier]) async {
+    func cancel(chapters: [ChapterIdentifier], requestIds: Set<UUID>? = nil) async {
         let chapterSet = Set(chapters)
         guard !chapterSet.isEmpty else { return }
         var cancelledDownloads: [Download] = []
         downloads.removeAll { download in
-            guard chapterSet.contains(download.chapterIdentifier) else { return false }
+            let matched = if let requestIds {
+                requestIds.contains(download.uuid)
+            } else {
+                chapterSet.contains(download.chapterIdentifier)
+            }
+            guard matched else { return false }
             var cancelled = download
             cancelled.status = .cancelled
             cancelledDownloads.append(cancelled)
             return true
         }
-        let operationToDrain: Task<Void, Never>? = if let activeChapter = activeOperation?.chapter, chapterSet.contains(activeChapter) {
-            invalidateActiveOperation()
+        let shouldInvalidate: Bool = if let active = activeOperation {
+            requestIds?.contains(active.downloadId) ?? chapterSet.contains(active.chapter)
         } else {
-            nil
+            false
         }
-        for chapter in chapterSet {
+        let operationToDrain = shouldInvalidate ? invalidateActiveOperation() : nil
+        let remainingChapters = Set(downloads.map(\.chapterIdentifier))
+        for chapter in chapterSet where !remainingChapters.contains(chapter) {
             cache.tmpDirectory(for: chapter).removeItem()
         }
         await operationToDrain?.value
@@ -185,7 +230,7 @@ actor DownloadTask: Identifiable {
     }
 
     func add(download: Download) {
-        guard !finished, !downloads.contains(where: { $0 == download }) else { return }
+        guard !finished, !downloads.contains(where: { $0.chapterIdentifier == download.chapterIdentifier }) else { return }
         downloads.append(download)
     }
 
@@ -261,7 +306,7 @@ extension DownloadTask {
             let source = await SourceManager.shared.source(for: chapterId.sourceKey)
 
             guard !finished else { return }
-            guard downloads.first?.chapterIdentifier == chapterId else { continue }
+            guard downloads.first == download else { continue }
 
             guard let source else {
                 // source not found, skip this download
@@ -294,6 +339,7 @@ extension DownloadTask {
             }
             activeOperation = ActiveChapterOperation(
                 id: operationId,
+                downloadId: currentDownload.uuid,
                 chapter: chapterId,
                 task: operationTask
             )
@@ -450,7 +496,7 @@ extension DownloadTask {
                     }
                     let pageFailed = result.data == nil || result.targetPath == nil || writeFailed
                     self.incrementProgress(
-                        for: download.chapterIdentifier,
+                        for: download.uuid,
                         operationId: operationId,
                         failedPage: pageFailed ? result.page.pageNumber : nil
                     )
@@ -475,7 +521,7 @@ extension DownloadTask {
                 }
                 let pageFailed = result.data == nil || result.targetPath == nil || writeFailed
                 self.incrementProgress(
-                    for: download.chapterIdentifier,
+                    for: download.uuid,
                     operationId: operationId,
                     failedPage: pageFailed ? page.pageNumber : nil
                 )
@@ -607,13 +653,13 @@ extension DownloadTask {
     }
 
     private func incrementProgress(
-        for id: ChapterIdentifier,
+        for downloadId: UUID,
         operationId: UUID,
         failedPage: Int? = nil
     ) {
         guard
             isCurrentOperation(operationId),
-            let downloadIndex = downloads.firstIndex(where: { $0.chapterIdentifier == id })
+            let downloadIndex = downloads.firstIndex(where: { $0.uuid == downloadId })
         else {
             return
         }
