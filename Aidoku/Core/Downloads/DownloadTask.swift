@@ -35,6 +35,7 @@ actor DownloadTask: Identifiable {
     private var pages: [Page] = []
 
     private(set) var running: Bool = false
+    private var finished: Bool = false
 
     private static let maxConcurrentPageTasks = 5
 
@@ -46,10 +47,16 @@ actor DownloadTask: Identifiable {
         case pageProcessorFailed
     }
 
-    init(id: String, cache: DownloadCache, downloads: [Download]) {
+    init(
+        id: String,
+        cache: DownloadCache,
+        downloads: [Download],
+        delegate: DownloadTaskDelegate? = nil
+    ) {
         self.id = id
         self.cache = cache
         self.downloads = downloads
+        self.delegate = delegate
     }
 
     func setDelegate(delegate: DownloadTaskDelegate?) {
@@ -57,7 +64,7 @@ actor DownloadTask: Identifiable {
     }
 
     func resume() {
-        guard !running else { return }
+        guard !running, !finished else { return }
         running = true
         Task {
             await next()
@@ -128,6 +135,7 @@ actor DownloadTask: Identifiable {
         } else {
             // cancel all downloads in task
             running = false
+            finished = true
             var manga: Set<MangaIdentifier> = []
             for i in downloads.indices {
                 downloads[i].status = .cancelled
@@ -155,12 +163,12 @@ actor DownloadTask: Identifiable {
     }
 
     func add(download: Download) {
-        guard !downloads.contains(where: { $0 == download }) else { return }
+        guard !finished, !downloads.contains(where: { $0 == download }) else { return }
         downloads.append(download)
     }
 
     func add(downloads newDownloads: [Download]) {
-        guard !newDownloads.isEmpty else { return }
+        guard !finished, !newDownloads.isEmpty else { return }
         var existing = Set(downloads.map(\.chapterIdentifier))
         downloads.reserveCapacity(downloads.count + newDownloads.count)
         for download in newDownloads where existing.insert(download.chapterIdentifier).inserted {
@@ -176,6 +184,7 @@ extension DownloadTask {
         // done with all downloads
         if downloads.isEmpty {
             running = false
+            finished = true
             await delegate?.taskFinished(task: self)
             return
         }
@@ -203,9 +212,12 @@ extension DownloadTask {
             Task {
                 await self.download(from: source)
             }
-        } else {
+        } else if let download = downloads.first {
             // source not found, skip this download
             downloads.removeFirst()
+            await delegate?.downloadCancelled(download: download)
+            await next()
+        } else {
             await next()
         }
     }
