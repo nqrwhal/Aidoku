@@ -335,7 +335,10 @@ extension DownloadManager {
 
     /// Remove all downloads.
     func deleteAll() async {
+        await queue.cancelAll()
         await cache.removeAll()
+        NotificationCenter.default.post(name: .downloadsRemoved, object: nil)
+        invalidateDownloadedMangaCache()
     }
 }
 
@@ -554,9 +557,16 @@ extension DownloadManager {
             return ([:], [])
         }
 
+        struct CandidateExtraEntry {
+            let url: URL
+            let dirName: String
+            let failed: Bool
+            let creationDate: Date?
+        }
+
         var finishedDirNames = Set<String>()
         var tmpStatusByDirName: [String: DownloadStatus] = [:]
-        var candidateExtraEntries: [(url: URL, dirName: String, failed: Bool, creationDate: Date?)] = []
+        var candidateExtraEntries: [CandidateExtraEntry] = []
 
         for entry in allEntries {
             let name = entry.lastPathComponent
@@ -569,7 +579,7 @@ extension DownloadManager {
                     let isFailed = cache.hasFailureMarker(inTmpDirectory: entry)
                     tmpStatusByDirName[dirName] = isFailed ? .failed : .queued
                     if isFailed {
-                        candidateExtraEntries.append((entry, dirName, true, values?.creationDate))
+                        candidateExtraEntries.append(.init(url: entry, dirName: dirName, failed: true, creationDate: values?.creationDate))
                     }
                 }
             } else if !name.hasPrefix(".") && (isDir || isRegularCbz) {
@@ -577,7 +587,7 @@ extension DownloadManager {
                     ? entry.deletingPathExtension().lastPathComponent
                     : name
                 finishedDirNames.insert(dirName)
-                candidateExtraEntries.append((entry, dirName, false, values?.creationDate))
+                candidateExtraEntries.append(.init(url: entry, dirName: dirName, failed: false, creationDate: values?.creationDate))
             }
         }
 
@@ -632,7 +642,14 @@ extension DownloadManager {
             return []
         }
 
-        var entries: [(url: URL, failed: Bool, isDirectory: Bool, creationDate: Date?, fileSize: Int64?)] = []
+        struct ScannedChapterEntry {
+            let url: URL
+            let failed: Bool
+            let creationDate: Date?
+            let fileSize: Int64?
+        }
+
+        var entries: [ScannedChapterEntry] = []
         entries.reserveCapacity(allEntries.count)
         for entry in allEntries {
             let name = entry.lastPathComponent
@@ -640,11 +657,11 @@ extension DownloadManager {
             let isDir = values?.isDirectory == true
             if name.hasPrefix(DownloadCache.tmpDirectoryPrefix) {
                 if isDir && cache.hasFailureMarker(inTmpDirectory: entry) {
-                    entries.append((entry, true, true, values?.creationDate, nil))
+                    entries.append(.init(url: entry, failed: true, creationDate: values?.creationDate, fileSize: nil))
                 }
             } else if !name.hasPrefix(".") && (isDir || entry.pathExtension == "cbz") {
                 let size = values?.isRegularFile == true ? values?.fileSize.map(Int64.init) : nil
-                entries.append((entry, false, isDir, values?.creationDate, size))
+                entries.append(.init(url: entry, failed: false, creationDate: values?.creationDate, fileSize: size))
             }
         }
 

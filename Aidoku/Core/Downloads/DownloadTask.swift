@@ -389,7 +389,17 @@ extension DownloadTask {
 
         let tmpDirectory = cache.tmpDirectory(for: download.chapterIdentifier)
         tmpDirectory.removeItem() // remove in case it exists from a previous failed download
-        tmpDirectory.createDirectory()
+        do {
+            try FileManager.default.createDirectory(at: tmpDirectory, withIntermediateDirectories: true)
+            guard tmpDirectory.isDirectory else {
+                await handleStorageFailure(for: download, operationId: operationId)
+                return
+            }
+        } catch {
+            LogManager.logger.error("Failed to create temporary download directory (\(tmpDirectory)): \(error)")
+            await handleStorageFailure(for: download, operationId: operationId)
+            return
+        }
 
         let language = download.chapter.language ?? source.languages.first
         let fetchedPages = ((try? await source.getPageList(
@@ -410,13 +420,21 @@ extension DownloadTask {
         else {
             return
         }
+        guard tmpDirectory.isDirectory else {
+            await handleStorageFailure(for: download, operationId: operationId)
+            return
+        }
         pages = fetchedPages
         downloads[0].total = pages.count
 
         var networkPages: [NetworkPage] = []
 
         for (i, page) in pages.enumerated() {
-            guard isCurrentOperation(operationId), tmpDirectory.exists else { return }
+            guard isCurrentOperation(operationId) else { return }
+            guard tmpDirectory.isDirectory else {
+                await handleStorageFailure(for: download, operationId: operationId)
+                return
+            }
             let pageNumber = String(format: "%03d", i + 1)
             let targetPath = tmpDirectory.appendingPathComponent(pageNumber)
 
@@ -450,7 +468,11 @@ extension DownloadTask {
                 var description = page.description
                 if description == nil {
                     description = try? await source.getPageDescription(page: page.toNew())
-                    guard isCurrentOperation(operationId), tmpDirectory.exists else { return }
+                    guard isCurrentOperation(operationId) else { return }
+                    guard tmpDirectory.isDirectory else {
+                        await handleStorageFailure(for: download, operationId: operationId)
+                        return
+                    }
                 }
                 if let description {
                     let data = description.data(using: .utf8)
@@ -459,8 +481,31 @@ extension DownloadTask {
             }
         }
 
+        let completedPages = await downloadNetworkPages(
+            networkPages,
+            for: download,
+            from: source,
+            tmpDirectory: tmpDirectory,
+            operationId: operationId
+        )
+        guard completedPages else { return }
+
+        // handle completion of the current download
+        guard isCurrentOperation(operationId), currentPage == pages.count else { return }
+        await handleChapterDownloadFinish(download: download, operationId: operationId)
+    }
+
+    private func downloadNetworkPages(
+        _ networkPages: [NetworkPage],
+        for download: Download,
+        from source: AidokuRunner.Source,
+        tmpDirectory: URL,
+        operationId: UUID
+    ) async -> Bool {
         if AppSettings.downloads.parallel.get() {
             // download pages from the network concurrently using a sliding window
+            var cancelled = false
+            var storageFailed = false
             await withTaskGroup(of: PageDownloadResult.self) { taskGroup in
                 let groupSize = max(1, min(source.config?.maximumParallelRequests ?? Self.maxConcurrentPageTasks, Self.maxConcurrentPageTasks))
                 var nextIndex = 0
@@ -473,10 +518,15 @@ extension DownloadTask {
                     }
                 }
                 for await result in taskGroup {
-                    guard self.isCurrentOperation(operationId), tmpDirectory.exists else {
-                        // download was cancelled, stop processing
+                    guard self.isCurrentOperation(operationId) else {
+                        cancelled = true
                         taskGroup.cancelAll()
-                        return
+                        break
+                    }
+                    guard tmpDirectory.isDirectory else {
+                        storageFailed = true
+                        taskGroup.cancelAll()
+                        break
                     }
                     if nextIndex < networkPages.count {
                         let page = networkPages[nextIndex]
@@ -485,16 +535,7 @@ extension DownloadTask {
                             await self.downloadPage(page, source: source, tmpDirectory: tmpDirectory)
                         }
                     }
-                    var writeFailed = false
-                    if let data = result.data, let path = result.targetPath {
-                        do {
-                            try data.write(to: path)
-                        } catch {
-                            writeFailed = true
-                            LogManager.logger.error("Error writing downloaded image: \(error)")
-                        }
-                    }
-                    let pageFailed = result.data == nil || result.targetPath == nil || writeFailed
+                    let pageFailed = !self.writeDownloadedPage(result)
                     self.incrementProgress(
                         for: download.uuid,
                         operationId: operationId,
@@ -502,24 +543,25 @@ extension DownloadTask {
                     )
                 }
             }
+            if cancelled {
+                return false
+            }
+            if storageFailed {
+                await handleStorageFailure(for: download, operationId: operationId)
+                return false
+            }
         } else {
             // download pages from the network serially
             for page in networkPages {
                 let result = await self.downloadPage(page, source: source, tmpDirectory: tmpDirectory)
-                guard self.isCurrentOperation(operationId), tmpDirectory.exists else {
-                    // download was cancelled, stop processing
-                    return
+                guard self.isCurrentOperation(operationId) else {
+                    return false
                 }
-                var writeFailed = false
-                if let data = result.data, let path = result.targetPath {
-                    do {
-                        try data.write(to: path)
-                    } catch {
-                        writeFailed = true
-                        LogManager.logger.error("Error writing downloaded image: \(error)")
-                    }
+                guard tmpDirectory.isDirectory else {
+                    await self.handleStorageFailure(for: download, operationId: operationId)
+                    return false
                 }
-                let pageFailed = result.data == nil || result.targetPath == nil || writeFailed
+                let pageFailed = !self.writeDownloadedPage(result)
                 self.incrementProgress(
                     for: download.uuid,
                     operationId: operationId,
@@ -527,10 +569,20 @@ extension DownloadTask {
                 )
             }
         }
+        return true
+    }
 
-        // handle completion of the current download
-        guard isCurrentOperation(operationId), currentPage == pages.count else { return }
-        await handleChapterDownloadFinish(download: download, operationId: operationId)
+    private func writeDownloadedPage(_ result: PageDownloadResult) -> Bool {
+        guard let data = result.data, let path = result.targetPath else {
+            return false
+        }
+        do {
+            try data.write(to: path)
+            return true
+        } catch {
+            LogManager.logger.error("Error writing downloaded image: \(error)")
+            return false
+        }
     }
 
     // fetch a single page's data
@@ -695,7 +747,11 @@ extension DownloadTask {
 
             // save metadata for failed download in downloads view
             await DownloadManager.shared.saveChapterMetadata(manga: download.manga, chapter: download.chapter, to: tmpDirectory)
-            guard isCurrentOperation(operationId), tmpDirectory.exists else { return }
+            guard isCurrentOperation(operationId) else { return }
+            guard tmpDirectory.isDirectory else {
+                await handleStorageFailure(for: download, operationId: operationId)
+                return
+            }
 
             markFailed(tmpDirectory: tmpDirectory)
 
@@ -705,39 +761,47 @@ extension DownloadTask {
                 await delegate?.downloadFailed(download: failed)
             }
         } else {
+            // Save chapter metadata after successful download
+            await DownloadManager.shared.saveChapterMetadata(manga: download.manga, chapter: download.chapter, to: tmpDirectory)
+            guard isCurrentOperation(operationId) else { return }
+            guard tmpDirectory.isDirectory else {
+                await handleStorageFailure(for: download, operationId: operationId)
+                return
+            }
+
+            let directory = cache.directory(for: download.chapterIdentifier)
             do {
-                // Save chapter metadata after successful download
-                await DownloadManager.shared.saveChapterMetadata(manga: download.manga, chapter: download.chapter, to: tmpDirectory)
-                guard isCurrentOperation(operationId), tmpDirectory.exists else { return }
-
-                let directory = cache.directory(for: download.chapterIdentifier)
-
                 try FileManager.default.moveItem(at: tmpDirectory, to: directory)
 
                 if AppSettings.downloads.compress.get() {
                     try FileManager.default.zipItem(at: directory, to: directory.appendingPathExtension("cbz"), shouldKeepParent: false)
                     directory.removeItem()
                 }
-
-                // save manga cover if not already present
-                let mangaDirectory = cache.directory(for: download.mangaIdentifier)
-                let coverPath = mangaDirectory.appendingPathComponent("cover.png")
-                if
-                    !coverPath.exists,
-                    let coverUrl = download.manga.cover.flatMap({ URL(string: $0) }),
-                    let source = await SourceManager.shared.source(for: download.chapterIdentifier.sourceKey)
-                {
-                    let request = await source.getModifiedImageRequest(url: coverUrl, context: nil)
-                    let result = try? await URLSession.shared.data(for: request)
-                    if let data = result?.0, self.isSuccessResponse(result?.1) {
-                        try? data.write(to: coverPath)
-                    }
-                }
-
-                await cache.add(chapter: download.chapterIdentifier)
             } catch {
                 LogManager.logger.error("Error moving temporary download directory (\(tmpDirectory)) to final location: \(error)")
+                directory.removeItem()
+                directory.appendingPathExtension("cbz").removeItem()
+                await handleStorageFailure(for: download, operationId: operationId)
+                return
             }
+
+            // save manga cover if not already present
+            let mangaDirectory = cache.directory(for: download.mangaIdentifier)
+            let coverPath = mangaDirectory.appendingPathComponent("cover.png")
+            if
+                !coverPath.exists,
+                let coverUrl = download.manga.cover.flatMap({ URL(string: $0) }),
+                let source = await SourceManager.shared.source(for: download.chapterIdentifier.sourceKey)
+            {
+                let request = await source.getModifiedImageRequest(url: coverUrl, context: nil)
+                let result = try? await URLSession.shared.data(for: request)
+                if !Task.isCancelled, isCurrentOperation(operationId), let data = result?.0, self.isSuccessResponse(result?.1) {
+                    try? data.write(to: coverPath)
+                }
+            }
+
+            guard isCurrentOperation(operationId) else { return }
+            await cache.add(chapter: download.chapterIdentifier)
             guard isCurrentOperation(operationId) else { return }
             if let downloadIndex = downloads.firstIndex(where: { $0 == download }) {
                 downloads[downloadIndex].status = .finished
@@ -747,6 +811,17 @@ extension DownloadTask {
         }
         if isCurrentOperation(operationId) {
             resetCurrentChapterState()
+        }
+    }
+
+    private func handleStorageFailure(for download: Download, operationId: UUID) async {
+        guard isCurrentOperation(operationId) else { return }
+        cache.tmpDirectory(for: download.chapterIdentifier).removeItem()
+        resetCurrentChapterState()
+        if let downloadIndex = downloads.firstIndex(where: { $0 == download }) {
+            var failed = downloads.remove(at: downloadIndex)
+            failed.status = .failed
+            await delegate?.downloadFailed(download: failed)
         }
     }
 
