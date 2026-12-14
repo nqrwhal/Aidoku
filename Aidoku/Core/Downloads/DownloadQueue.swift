@@ -244,11 +244,17 @@ actor DownloadQueue {
         if queue.isEmpty {
             clearPendingResume()
         }
+        var chaptersBySource: [String: [ChapterIdentifier]] = [:]
         for chapter in chapters {
-            if let task = tasks[chapter.sourceKey] {
-                await task.cancel(chapter: chapter)
+            chaptersBySource[chapter.sourceKey, default: []].append(chapter)
+        }
+        for (sourceKey, sourceChapters) in chaptersBySource {
+            if let task = tasks[sourceKey] {
+                await task.cancel(chapters: sourceChapters)
             } else {
-                cache.tmpDirectory(for: chapter).removeItem()
+                for chapter in sourceChapters {
+                    cache.tmpDirectory(for: chapter).removeItem()
+                }
             }
         }
         resumeBackgroundWaiter()
